@@ -1,0 +1,97 @@
+http:
+  port: "8082"
+  private.port: "8091"
+  # Tiempo máximo que el listener espera la respuesta del flujo (Mule 4.10+ corta en 30s con 408).
+  # Escalonado sapi < bapi < xapi para que cada capa espere a la de abajo (reportes BIP).
+  # Exportación completa de una empresa (200 mil filas): BIP ~70-110 s. Escalonado sapi 230 < bapi 260 < xapi 290 s (< 300 s del balanceador de CloudHub).
+  listener.readTimeout: "230000"
+  downstream.protocol: "HTTPS"
+
+# Oracle BI Publisher - Data Model path for team absence query
+bip:
+  report:
+    teamday:
+      path: "/Custom/Integraciones_OCloud/Ausencias/Team-day_REP.xdo"
+    overlaps:
+      path: "/Custom/Integraciones_OCloud/Ausencias/Saber-Empalmes/Obtener-Empalmes_REP.xdo"
+    # Reportes Fase 2 (portal de administración)
+    general:
+      path: "/Custom/Integraciones_OCloud/Ausencias/reporte-general/Reporte_REP.xdo"
+    terminations:
+      path: "/Custom/Integraciones_OCloud/Ausencias/liquidaciones/Bajas_REP.xdo"
+    # Autoaprobación RF7 (scheduler-autoapproval.xml; SQL en sql/oracle-bip/reporte_autoaprobacion.sql)
+    autoapproval:
+      path: "/Custom/Integraciones_OCloud/Ausencias/autoaprobacion/Autoaprobacion_REP.xdo"
+    # KPIs de Estructura Organizacional (scheduler-team-kpis.xml; SQL en sql/oracle-bip/team-kpis-snapshot.sql)
+    teamkpis:
+      path: "/Custom/Integraciones_OCloud/Ausencias/Team-KPIs/Team-KPIs_REP.xdo"
+    # RF26 días pendientes del excolaborador (sql/oracle-bip/reporte_liquidacion_pendientes.sql)
+    liquidacion:
+      path: "/Custom/Integraciones_OCloud/Ausencias/liquidaciones/dias-pagar/LiquidacionesDiasPendientesPagar_REP.xdo"
+      # Vigencia legal de días de periodos anteriores, en meses desde su generación (LFT)
+      mesesVigencia: "18"
+    # Formato con el que BIP recibe los parámetros tipo Date (P_FECHA_CORTE, p_start_date, p_end_date)
+    dateFormat: "yyyy-MM-dd"
+    defaultLimit: "100"
+    # Reportes grandes (exportación): BIP puede tardar; sapi corta a 230s, bapi a 250s y xapi a 280s
+    timeoutMs: "200000"
+    # Exportación a archivo (/reports/*/export): tope de filas enviado como P_LIMIT
+    export:
+      maxRows: "500000"
+      # Excel se arma en memoria (no hay streaming para xlsx): arriba de este tope → 400, usar CSV o filtros
+      xlsxMaxRows: "50000"
+  user: ""
+  password: ""
+
+tls:
+  keystorePath: "keystore.jks"
+  type: "JKS"
+  alias: ""
+'secure::tls':
+  password: "${TLS_KEYSTORE_PASSWORD}"
+  keyPassword: "${TLS_KEY_PASSWORD}"
+  
+
+# TTL del cache de tokens JWT (Object Store en memoria). Oracle acepta el token ~8h;
+# 420 min (7h) deja margen antes de la expiracion real.
+cache:
+  jwt:
+    ttl:
+      minutes: "420"
+
+# Catálogos de combos de Reportes (Empresa / Dirección / Departamento) - Oracle HCM REST
+# limit = filas por página (máx. Oracle 500); maxPages = tope de páginas por catálogo.
+oracle:
+  catalog:
+    limit: "500"
+    maxPages: "20"
+    legalEmployers:
+      path: "/hcmRestApi/resources/11.13.18.05/legalEmployersLov"
+    directions:
+      path: "/hcmRestApi/resources/11.13.18.05/organizations"
+    departments:
+      path: "/hcmRestApi/resources/11.13.18.05/organizations"
+
+# Autoaprobación de vacaciones (RF7/RF8): aprueba las solicitudes PENDIENTES cuyo primer día ya llegó.
+#   enabled       → "false" apaga los schedulers (el disparo manual POST /jobs/autoapproval sigue disponible)
+#   cron.*        → Quartz, zona America/Mexico_City (00:05 y reintento 07:00)
+#   goLiveDate    → nunca toma solicitudes que inicien antes de esta fecha (evita aprobar históricas)
+#   lookbackDays  → además de hoy, revisa N días atrás (por si una corrida falló)
+#   maxPerRun     → tope de solicitudes por corrida (p_limit del reporte BIP)
+autoapproval:
+  enabled: "true"
+  cron:
+    main: "0 5 0 * * ?"
+    retry: "0 0 7 * * ?"
+  goLiveDate: "2026-11-21"
+  lookbackDays: "3"
+  maxPerRun: "500"
+
+# KPIs de la pantalla Estructura (foto por gerente en Postgres team_kpis_snapshot)
+#   enabled   → "false" apaga el scheduler (el disparo manual POST /jobs/team-kpis sigue disponible)
+#   cron      → Quartz, zona America/Mexico_City: cada hora de 06:00 a 22:00
+#   batchSize → filas por lote del upsert en Postgres
+teamKpis:
+  enabled: "true"
+  cron: "0 0 6-22 * * ?"
+  batchSize: "2000"

@@ -1,0 +1,12 @@
+# Puerto local único para sapi-oracle (evita conflicto con bapi/xapi)
+# downstream.protocol: HTTP en local (common.yaml tiene HTTPS para CloudHub)
+http:
+  private.port: "8093"
+  downstream.protocol: "HTTP"
+
+# SOLO LOCAL: apagar schedulers para que no aprueben solicitudes de prueba.
+# El disparo manual POST /jobs/autoapproval sigue disponible.
+autoapproval:
+  enabled: "false"
+teamKpis:
+  enabled: "false"

@@ -1,0 +1,209 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<mule xmlns:os="http://www.mulesoft.org/schema/mule/os"
+	xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+	xmlns="http://www.mulesoft.org/schema/mule/core"
+	xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/os http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd">
+
+	<!--
+	    get-hcm-jwt
+	    ============================================================
+	    Genera (o reutiliza desde caché en memoria) un JWT firmado
+	    con RS256 para autenticarse contra Oracle HCM.
+
+	    Caché por usuario:
+	      - Key: "hcm-jwt-{username}"
+	      - TTL: 7 horas (el token dura 8h; renovamos 1h antes)
+	      - Store: JWT_InMemory_Store (Object Store en memoria, sin Redis)
+
+	    Flujos que usan token de usuario específico (tokenUser):
+	      - patch-vacation-action-flow → token del gerente que aprueba/rechaza
+
+	    Flujos que usan SIEMPRE el token de integración (OC.INTEGRATION.ORA):
+	      - post-vacation-save-flow → Oracle HCM requiere usuario con privilegios de
+	        integración para POST /absences. El empleado NO tiene permisos para crear
+	        ausencias directamente. El personId en el body identifica al empleado.
+
+	    Todos los demás flows usan el token de integración (OC.INTEGRATION.ORA).
+
+	    NOTA sobre OS:KEY_NOT_FOUND:
+	      En Mule 4.9.17 el ObjectStore connector lanza OS:KEY_NOT_FOUND incluso
+	      cuando se configura <os:default-value>#[null]</os:default-value>, porque
+	      el runtime evalúa null como "valor no resuelto" y propaga la excepción.
+	      Por eso se usa el patrón try/on-error-continue con logException="false"
+	      para capturar el Cache MISS sin que MuleSoft lo registre como ERROR en
+	      DefaultExceptionListener. El WARN del logger interno sigue apareciendo
+	      para trazabilidad.
+	    ============================================================
+	-->
+	<flow name="get-hcm-jwt" doc:id="bfe6f154-d2cf-4e46-b1ba-92a3b88e2e3b">
+
+		<!-- Determinar el usuario para este token -->
+		<set-variable
+			variableName="jwtCacheUser"
+			value="#[vars.tokenUser default p('secure::token.user') default '']"
+			doc:name="Resolve JWT User"
+			doc:id="jwt-resolve-user-001" />
+
+		<!-- Guardia: sin usuario resuelto la key sería "hcm-jwt-" (un solo slot compartido
+		     por todos los usuarios → colisión/reuso de tokens). Mejor fallar explícito. -->
+		<choice doc:name="JWT user resuelto?" doc:id="jwt-validate-user-001">
+			<when expression="#[isEmpty(vars.jwtCacheUser)]">
+				<raise-error type="APP:CONFIG_ERROR"
+					description="No se pudo resolver el usuario del token JWT: define vars.tokenUser o la propiedad secure::token.user."
+					doc:name="Raise CONFIG_ERROR" doc:id="jwt-raise-config-001"/>
+			</when>
+		</choice>
+
+		<!-- Construir la clave de caché: "hcm-jwt-{username}" -->
+		<set-variable
+			variableName="jwtCacheKey"
+			value="#['hcm-jwt-' ++ vars.jwtCacheUser]"
+			doc:name="Build Cache Key"
+			doc:id="jwt-cache-key-001" />
+
+		<!--
+		    Intentar leer el token del Object Store en memoria.
+		    logException="false" en el on-error-continue suprime el ERROR log
+		    del DefaultExceptionListener cuando la clave no existe (Cache MISS).
+		    Esto es comportamiento normal en el primer arranque y no debe
+		    aparecer como ERROR en los logs de producción.
+		-->
+		<try doc:name="Try Read JWT from Cache" doc:id="jwt-try-cache-read-001">
+			<os:retrieve
+				key="#[vars.jwtCacheKey]"
+				objectStore="JWT_InMemory_Store"
+				target="token"
+				targetValue="#[payload]"
+				doc:name="Read JWT from Cache"
+				doc:id="jwt-os-retrieve-001" />
+
+			<logger level="INFO"
+				doc:name="Cache HIT"
+				doc:id="jwt-cache-hit-001"
+				message='#["JWT Cache HIT | user=" ++ vars.jwtCacheUser ++ " | key=" ++ vars.jwtCacheKey]' />
+
+			<error-handler>
+				<!--
+				    Cache MISS: el token no existe en el ObjectStore.
+				    logException="false" → suprime el ERROR log en DefaultExceptionListener.
+				    Este es el comportamiento esperado en el primer arranque o tras expiración del TTL.
+				-->
+				<on-error-continue
+					type="OS:KEY_NOT_FOUND"
+					logException="false"
+					doc:name="Cache MISS - Generate new JWT"
+					doc:id="jwt-cache-miss-001">
+
+					<!-- Marcar que el token fue recién generado (Cache MISS) -->
+					<set-variable variableName="jwtWasNewlyGenerated" value="#[true]"
+						doc:name="Mark Token as Newly Generated" doc:id="jwt-newly-generated-001" />
+
+					<logger level="INFO"
+						doc:name="Cache MISS"
+						doc:id="jwt-cache-miss-log-001"
+						message='#["JWT Cache MISS | user=" ++ vars.jwtCacheUser ++ " | key=" ++ vars.jwtCacheKey ++ " | Generating new token..."]' />
+
+					<!-- Paso 1: Construir el header JWT con thumbprint del certificado -->
+					<set-variable
+						variableName="header"
+						doc:name="Build JWT Header"
+						doc:id="jwt-header-001"
+						value="#[%dw 2.0
+output application/java
+import * from dw::Crypto
+import * from dw::core::Binaries
+
+var certFile = readUrl('classpath://publickey.cer', 'text')
+
+fun makeUrlSafe(base64: String) =
+    base64 replace '+' with '-'
+           replace '/' with '_'
+           replace '=' with ''
+
+fun getThumbprint(cert: String) = do {
+    var base64Content = (cert scan /-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/)[0][1]
+    var cleanedBase64 = base64Content replace /\s/ with ''
+    var sha1Hash = hashWith(fromBase64(cleanedBase64), 'SHA-1')
+    ---
+    makeUrlSafe(toBase64(sha1Hash))
+}
+
+var x5t = getThumbprint(certFile)
+
+---
+'{&quot;alg&quot;:&quot;RS256&quot;,&quot;typ&quot;:&quot;JWT&quot;,&quot;x5t&quot;:&quot;' ++ x5t ++ '&quot;}']" />
+
+					<!-- Paso 2: Construir el payload JWT -->
+					<set-variable
+						variableName="payload"
+						doc:name="Build JWT Payload"
+						doc:id="jwt-payload-001"
+						value="#[%dw 2.0
+output application/java
+
+var iat = (now() as Number {unit: 'seconds'})
+var exp = iat + 28800
+var jti = uuid() replace '-' with ''
+
+var jwtPayload = {
+    'iss': p('secure::token.cert'),
+    'sub': vars.jwtCacheUser,
+    'aud': 'https://' ++ p('secure::oracle.base'),
+    'iat': iat,
+    'exp': exp,
+    'jti': jti
+}
+
+---
+write(jwtPayload, 'application/json', {'indent': false})]" />
+
+					<!-- Paso 3: Firmar el JWT con la clave privada RSA -->
+					<ee:transform doc:name="Sign JWT" doc:id="jwt-sign-001">
+						<ee:message />
+						<ee:variables>
+							<ee:set-variable variableName="token"><![CDATA[%dw 2.0
+output application/java
+import java!com::coppel::libraries::NimbusSigner
+
+var privateKeyPEM = readUrl('classpath://private_key.pem', 'text')
+
+---
+"Bearer " ++ NimbusSigner::signJWT(vars.header, vars.payload, privateKeyPEM)]]></ee:set-variable>
+						</ee:variables>
+					</ee:transform>
+
+					<!-- Paso 4: Guardar el token en caché (TTL controlado por el Object Store: 7h) -->
+					<os:store
+						key="#[vars.jwtCacheKey]"
+						objectStore="JWT_InMemory_Store"
+						failIfPresent="false"
+						doc:name="Store JWT in Cache"
+						doc:id="jwt-os-store-001">
+						<os:value>#[vars.token]</os:value>
+					</os:store>
+
+					<logger level="INFO"
+						doc:name="Token Generated and Cached"
+						doc:id="jwt-generated-log-001"
+						message='#["JWT Generated and Cached | user=" ++ vars.jwtCacheUser ++ " | key=" ++ vars.jwtCacheKey]' />
+
+					<!-- ══════════════════════════════════════════════════════════════
+					     SEGURIDAD: El token nunca se imprime en logs, incluso en ambiente local.
+					     El logger anterior confirma la generación usando solamente usuario y llave de caché.
+					     ══════════════════════════════════════════════════════════════ -->
+				</on-error-continue>
+			</error-handler>
+		</try>
+
+		<logger level="INFO"
+			doc:name="Token User Ready"
+			doc:id="jwt-ready-log-001"
+			message='#["Token User: " ++ vars.jwtCacheUser]' />
+
+	</flow>
+</mule>

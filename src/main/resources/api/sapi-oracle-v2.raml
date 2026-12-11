@@ -1,0 +1,1721 @@
+#%RAML 1.0
+title: SAPI Oracle HCM v2
+description: |
+  System API que integra directamente con Oracle HCM Cloud.
+  Expone operaciones de empleados, vacaciones, balance y datos de equipo.
+  Consume la REST API de Oracle HCM y el servicio SOAP de BI Publisher.
+version: v1
+baseUri: https://{host}/api/v1
+mediaType: application/json
+
+annotationTypes:
+  operationId:
+    type: string
+    allowedTargets: Method
+
+# ─────────────────────────────────────────────
+# TYPES
+# ─────────────────────────────────────────────
+types:
+  EmployeeInfo:
+    type: object
+    properties:
+      personId:
+        type: string
+        description: ID de persona en Oracle HCM
+        example: "300000000000101"
+      personNumber:
+        type: string
+        description: Número de persona
+        example: "31962562"
+      assignmentNumber:
+        type: string
+        description: Número de asignación
+        example: E31962562
+      name:
+        type: string
+        description: Nombre completo del empleado
+        example: Juan Pérez García
+      department:
+        type: string
+        description: Departamento
+        example: Tecnología
+      center:
+        type: string
+        description: Centro de trabajo
+        example: "236524"
+      company:
+        type: string
+        description: Razón social
+        example: Empresa S.A. de C.V.
+      hireDate:
+        type: date-only
+        description: Fecha de contratación
+        example: "2018-03-15"
+      seniority:
+        type: string
+        description: Antigüedad calculada
+        example: "7.1"
+      managerName:
+        type: string
+        description: Nombre del jefe directo
+        example: María López Hernández
+      assignmentId:
+        type: string
+        description: ID de asignación Oracle
+        example: "300000000000201"
+      legalEntityId:
+        type: string
+        description: ID de entidad legal Oracle
+        example: "300000002909032"
+      photo:
+        type: string | nil
+        description: Foto del empleado en base64
+        example: "/9j/4AAQSkZJRgAB..."
+      managerFlag:
+        type: boolean
+        description: Indica si el empleado tiene personal a cargo
+        example: false
+      employeeCategoryCode:
+        type: string
+        description: Código de categoría de empleado en Oracle (GCP_DIR = Directivos, GCP_TRAB = Trabajadores). Vacío si no se pudo obtener.
+        example: GCP_TRAB
+      employeeCategory:
+        type: string
+        description: Tipo de nómina (Directivos / Trabajadores)
+        example: Trabajadores
+      isDirectivo:
+        type: boolean
+        description: true si el empleado es de nómina Directivos
+        example: false
+
+  DirectReport:
+    type: object
+    properties:
+      personId:
+        type: string
+        example: "300000012345678"
+      displayName:
+        type: string
+        example: Ana García López
+      assignmentId:
+        type: string
+        example: "300000012345679"
+      assignmentName:
+        type: string
+        example: Desarrolladora de Software
+      assignmentNumber:
+        type: string
+        example: ET90123456-1
+
+  Department:
+    type: object
+    properties:
+      departmentId:
+        type: string
+        example: "300000000123456"
+      name:
+        type: string
+        example: Tecnología y Desarrollo
+
+  ReportPage:
+    type: object
+    properties:
+      rows:
+        type: array
+        items: object
+      limit: integer
+      offset: integer
+      hasMore: boolean
+
+  CatalogItem:
+    type: object
+    properties:
+      id:
+        type: string
+        example: "300000002909032"
+      name:
+        type: string
+        example: COPPEL SA DE CV
+
+  EmployeeAbsence:
+    type: object
+    properties:
+      absenceId:
+        type: string
+        example: "300004865787766"
+      absenceTypeId:
+        type: string
+        example: "300004866585228"
+      absenceTypeName:
+        type: string
+        example: Vacaciones Anuales
+      status:
+        type: string
+        example: Aprobado
+      startDate:
+        type: date-only
+        example: "2026-04-01"
+      endDate:
+        type: date-only
+        example: "2026-04-05"
+      duration:
+        type: number
+        example: 5
+
+  VacationSummary:
+    type: object
+    properties:
+      totalAgendados:
+        type: integer
+        description: Días con estatus SUBMITTED (por aprobar)
+        example: 3
+      totalAprobados:
+        type: integer
+        description: Días aprobados (APPROVED/COMPLETED)
+        example: 10
+      totalDias:
+        type: integer
+        description: Suma total de días en cualquier estatus
+        example: 13
+      periodos:
+        type: integer
+        description: Número de periodos/registros activos
+        example: 2
+      employeeCategoryCode:
+        type: string
+        required: false
+        description: Código de la categoría del empleado
+        example: "GCP_TRAB"
+      employeeCategory:
+        type: string
+        required: false
+        description: Descripción de la categoría del empleado
+        example: "Trabajadores"
+
+  AbsenceType:
+    type: object
+    properties:
+      id:
+        type: string
+        description: ID del tipo de ausencia
+        example: "300004866585228"
+      name:
+        type: string
+        description: Nombre del tipo
+        example: Vacaciones Anuales
+
+  VacationScheduleItem:
+    type: object
+    properties:
+      absenceId:
+        type: string
+        example: "300004865787766"
+      absenceTypeId:
+        type: string
+        example: "300004866585228"
+      status:
+        type: string
+        example: Aprobado
+      approvalStatus:
+        type: string
+        example: APPROVED
+      startDate:
+        type: date-only
+        example: "2026-04-01"
+      endDate:
+        type: date-only
+        example: "2026-04-05"
+      duration:
+        type: number
+        example: 5
+
+  VacationDay:
+    type: object
+    properties:
+      PersonAbsenceEntryDetailId:
+        type: integer | nil
+        example: 300004892006608
+      PersonAbsenceEntryId:
+        type: integer | nil
+        example: 300004892006607
+      AbsenceDate:
+        type: date-only | nil
+        example: "2026-09-25"
+      AbsenceDatetime:
+        type: datetime | nil
+        example: "2026-09-25T13:00:00+00:00"
+      AbsenceEndDatetime:
+        type: datetime | nil
+        example: "2026-09-25T18:00:00+00:00"
+      Duration:
+        type: number | nil
+        example: 0.5
+      StartTime:
+        type: string | nil
+        example: "13:00"
+      EndTime:
+        type: string | nil
+        example: "18:00"
+      type:
+        type: string
+        enum: [Completo, Matutino, Vespertino]
+        example: Vespertino
+
+  VacationDetailItem:
+    type: object
+    properties:
+      des_comentario: string
+      fec_fin: string
+      fec_ini: string
+      num_dias: string
+      idu_estatus: string
+      des_estatus: string
+      color: string
+      colorletra: string
+      color_gerente: string
+      fec_estatus: string
+      days:
+        type: VacationDay[]
+
+  VacationDetailResponse:
+    type: array
+    items: VacationDetailItem
+
+  VacationRequest:
+    type: object
+    properties:
+      personId:
+        type: string
+        required: true
+        example: "300000000000101"
+      assignmentId:
+        type: string
+        required: true
+        example: "300000000000201"
+      legalEntityId:
+        type: string
+        required: true
+        example: "300000002909032"
+      absenceTypeId:
+        type: string
+        required: true
+        example: "300004866585228"
+      comments:
+        type: string
+        required: false
+      employeeName:
+        type: string
+        required: false
+      dates:
+        type: array
+        required: true
+        items:
+          type: object
+          properties:
+            date:
+              type: date-only
+              example: "2026-07-21"
+            duration:
+              type: number
+              description: "1 = completo, 0.5 = medio día"
+              example: 1
+            tipo:
+              type: string
+              description: "'c' = completo, 'm' = mañana, 'v' = vespertino"
+              required: false
+              example: c
+
+  VacationUpdateRequest:
+    type: object
+    properties:
+      absenceId:
+        type: string
+        required: true
+        example: "300004869835523"
+      personId:
+        type: string
+        required: true
+        description: PersonId del empleado dueño de la ausencia.
+        example: "300000000000101"
+      comments:
+        type: string
+        required: true
+        description: Comentario de la actualización. Se guarda en el campo 'comments' de la ausencia en Oracle HCM.
+        example: "Ajuste de fechas por viaje"
+      dates:
+        type: array
+        required: true
+        items:
+          type: object
+          properties:
+            date:
+              type: date-only
+              example: "2026-07-21"
+            duration:
+              type: number
+              example: 1
+
+  VacationActionRequest:
+    type: object
+    properties:
+      personId:
+        type: string
+        required: true
+        example: "300000000000101"
+      absenceId:
+        type: string
+        required: true
+        example: "300004869835523"
+      action:
+        type: string
+        required: true
+        description: "APPROVE | REJECT"
+        example: APPROVE
+
+  VacationBalanceRequest:
+    type: object
+    properties:
+      personId:
+        type: string
+        required: true
+        example: "300000000000101"
+      assignmentId:
+        type: string
+        required: true
+        example: "300000000000201"
+      legalEntityId:
+        type: string
+        required: true
+        example: "300000002909032"
+      absenceTypeId:
+        type: string
+        required: true
+        example: "300004866585228"
+      absenceTypeName:
+        type: string
+        required: false
+        description: Nombre del tipo de ausencia. Si no se envía se consulta en Oracle para ubicar su plan.
+        example: "Vacaciones pendientes del año pasado"
+      date:
+        type: date-only
+        required: false
+        description: Fecha de consulta (formato yyyy-MM-dd)
+        example: "2026-04-21"
+
+  BalanceAddRequest:
+    type: object
+    properties:
+      personId:
+        type: string
+        required: true
+        description: ID de persona en Oracle HCM; el PersonNumber para HDL se resuelve en Oracle
+        example: "300000000000101"
+      assignmentNumber:
+        type: string
+        required: true
+        example: E31962562
+      planName:
+        type: string
+        required: true
+        example: Plan Vacaciones Dias Adicionales
+      value:
+        type: string
+        required: true
+        example: "5"
+
+  TeamDataItem:
+    type: object
+    properties:
+      personId:
+        type: string
+        description: ID de persona en Oracle HCM
+        example: "300000000000101"
+      displayName:
+        type: string
+        description: Nombre completo del empleado (en mayúsculas)
+        example: JUAN PÉREZ GARCÍA
+      workerNumber:
+        type: string
+        description: Número de empleado
+        example: "31962562"
+      tienePendientes:
+        type: boolean
+        description: Indica si el empleado tiene solicitudes pendientes de aprobación
+        example: false
+      colorLetra:
+        type: string | nil
+        description: Color hex para resaltar el nombre del empleado (pendientes)
+        example: "#FFFF00"
+      colorEmpalmado:
+        type: string | nil
+        description: Color hex cuando el empleado tiene empalme de ausencias
+        example: "#FF7043"
+      assignmentId:
+        type: string | nil
+        description: ID de asignación Oracle HCM
+        example: "300000000000201"
+      nomEstatus:
+        type: string | nil
+        description: Nombre del estatus de la solicitud pendiente
+        example: "Pendiente"
+
+  AllReportItem:
+    type: object
+    properties:
+      color:
+        type: string
+        description: Color hex de estatus
+        example: "#A8D5A2"
+      num_centro:
+        type: string
+        example: "230463"
+      nom_estatus:
+        type: string
+        example: Activo
+      num_empleado:
+        type: string
+        example: "31962562"
+      colorletra:
+        type: string
+        example: "#000000"
+      nom_empleado:
+        type: string
+        example: Juan Pérez García
+      fotoperfil:
+        type: string | nil
+        example: null
+
+  SaveResponse:
+    type: object
+    properties:
+      status:
+        type: string
+        example: SUCCESS
+      message:
+        type: string
+        example: ok
+      absenceId:
+        type: string | nil
+        description: personAbsenceEntryId devuelto por Oracle.
+        example: "300004889011604"
+
+  ErrorResponse:
+    type: object
+    properties:
+      error:
+        type: object
+        properties:
+          id:
+            type: string
+            example: API-001
+          code:
+            type: integer
+            example: 4001
+          title:
+            type: string
+            example: BAD_REQUEST
+          message:
+            type: string
+            example: One or more required fields are missing or contain invalid values.
+          description:
+            type: string
+            example: One or more required fields are missing or contain invalid values.
+
+# ─────────────────────────────────────────────
+# EMPLOYEE
+# ─────────────────────────────────────────────
+/employee:
+  /{workerNumber}:
+    uriParameters:
+      workerNumber:
+        type: string
+        description: Número de empleado (WorkerNumber en Oracle)
+        example: "31962562"
+    get:
+      displayName: Obtener información del empleado
+      description: |
+        Consulta Oracle HCM con el WorkerNumber del empleado.
+        Retorna datos personales, laborales y foto del empleado.
+      (operationId): getEmployeeInfo
+      queryParameters:
+        includePhoto:
+          type: boolean
+          required: false
+          default: true
+          description: Si es false, omite la consulta a personImages.
+          example: false
+        personId:
+          type: string
+          required: false
+          description: |
+            PersonId del colaborador (lo manda bapi desde el usuario del token). Si viene, la búsqueda
+            en employmentInfo es por PersonId (indexado) en lugar de WorkerNumber (sin índice, ~0.7 s más).
+          example: "300000000000101"
+      responses:
+        200:
+          description: Información del empleado obtenida correctamente
+          body:
+            application/json:
+              type: EmployeeInfo
+        404:
+          description: Empleado no encontrado en Oracle HCM
+          body:
+            application/json:
+              type: ErrorResponse
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+
+  /direct-reports:
+    get:
+      displayName: Obtener reportes directos del gerente
+      description: |
+        Retorna la lista de empleados que reportan directamente al gerente dado su personId.
+      (operationId): getDirectReports
+      queryParameters:
+        personId:
+          type: string
+          required: true
+          description: PersonId del gerente en Oracle HCM
+          example: "300000000000101"
+        assignmentId:
+          type: string
+          required: true
+          description: AssignmentId del gerente
+          example: "300000000000201"
+      responses:
+        200:
+          description: Lista de reportes directos
+          body:
+            application/json:
+              type: DirectReport[]
+        404:
+          description: Gerente no encontrado o sin reportes directos
+          body:
+            application/json:
+              type: ErrorResponse
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+
+  /departments:
+    get:
+      displayName: Obtener departamentos del gerente
+      description: |
+        Retorna los departamentos bajo la responsabilidad del gerente.
+      (operationId): getDepartments
+      queryParameters:
+        personId:
+          type: string
+          required: true
+          description: PersonId del gerente en Oracle HCM
+          example: "300000000000101"
+        assignmentId:
+          type: string
+          required: true
+          description: AssignmentId del gerente
+          example: "300000000000201"
+      responses:
+        200:
+          description: Lista de departamentos
+          body:
+            application/json:
+              type: Department[]
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+
+  /{personId}/vacations/summary:
+    uriParameters:
+      personId:
+        type: string
+        description: PersonId del empleado
+        example: "300000000000101"
+    get:
+      displayName: Resumen de vacaciones del empleado
+      description: |
+        Retorna el resumen agregado de vacaciones del empleado:
+        días agendados, aprobados, total y número de periodos.
+      (operationId): getVacationSummary
+      queryParameters:
+        assignmentId:
+          type: string
+          required: false
+          description: AssignmentId del empleado
+          example: "300000000000201"
+        role:
+          type: string
+          required: false
+          enum: [EMPLOYEE, MANAGER, SUBSTITUTE]
+          default: EMPLOYEE
+          description: |
+            Rol del solicitante. Si es MANAGER o SUBSTITUTE, filtra las ausencias
+            a solo AWAITING, SCHEDULED, INPROGRESS en la query de Oracle.
+          example: MANAGER
+        month:
+          type: integer
+          required: false
+          description: Mes para filtrar ausencias (1-12). Requiere year.
+          example: 7
+        year:
+          type: integer
+          required: false
+          description: Año para filtrar ausencias (ej. 2026). Requiere month.
+          example: 2026
+      responses:
+        200:
+          description: Resumen de vacaciones obtenido correctamente
+          body:
+            application/json:
+              type: VacationSummary
+        404:
+          description: No se encontraron registros
+          body:
+            application/json:
+              type: ErrorResponse
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+
+# ─────────────────────────────────────────────
+# VACATIONS
+# ─────────────────────────────────────────────
+/vacations:
+  /escalated:
+    get:
+      displayName: Solicitudes escaladas al N+2 (RF27)
+      description: |
+        Solicitudes PENDIENTES de colaboradores que son suplentes activos de su propio jefe
+        directo (N+1), para que las atienda el jefe de ese jefe (N+2). Se aprueban con
+        PATCH /vacations/action usando personId = managerPersonId (N+1).
+      (operationId): getEscalatedRequests
+      queryParameters:
+        personId:
+          type: string
+          required: true
+          description: PersonId del N+2
+        assignmentId:
+          type: string
+          required: true
+          description: AssignmentId del N+2
+      responses:
+        200:
+          body:
+            application/json:
+              example: |
+                [ { "absenceId": "300004895378445", "absenceType": "Vacaciones", "startDate": "2026-12-01", "endDate": "2026-12-02", "duration": 2, "employeePersonId": "300000000000101", "employeeNumber": "90000001", "employeeName": "Nombre", "managerPersonId": "300000000000102", "managerName": "Nombre del jefe" } ]
+  post:
+    displayName: Registrar solicitud de vacaciones (síncrono)
+    description: |
+      Registra una nueva solicitud de vacaciones en Oracle HCM. SÍNCRONO (sin jobs):
+      espera el POST /absences, descomprime la respuesta y expone personAbsenceEntryId
+      como absenceId. La solicitud queda pendiente de autorización (el personId lo envía
+      BAPI con el usuario del token). En error devuelve la respuesta canónica.
+      Permite días completos (duration=1) y medios días (duration=0.5). personId obligatorio.
+    (operationId): saveVacation
+    body:
+      application/json:
+        type: VacationRequest
+    responses:
+      200:
+        description: Vacaciones registradas correctamente
+        body:
+          application/json:
+            type: SaveResponse
+      400:
+        description: Datos de entrada inválidos
+        body:
+          application/json:
+            type: ErrorResponse
+      500:
+        description: Error interno del servidor
+        body:
+          application/json:
+            type: ErrorResponse
+
+  patch:
+    displayName: Actualizar días de una ausencia pendiente del dueño
+    description: |
+      Actualiza una ausencia en Oracle HCM. SÍNCRONO (sin jobs): UNA llamada batch ADF
+      atómica (comments del padre + creates + deletes + updates de días; los días sin
+      cambio real se omiten). Responde el resultado real (SUCCESS + agregadas/eliminadas/
+      actualizadas) o el error real de Oracle. Siempre valida que la ausencia pertenezca
+      al personId (dueño según Oracle; BAPI lo envía con el usuario del token) y solo
+      permite modificar ausencias pendientes (AWAITING). Autorizadas, rechazadas,
+      canceladas, completadas o desconocidas se rechazan antes del batch.
+    (operationId): updateVacationDays
+    body:
+      application/json:
+        type: VacationUpdateRequest
+    responses:
+      200:
+        description: Vacaciones actualizadas correctamente
+        body:
+          application/json:
+            type: SaveResponse
+      400:
+        description: Datos de entrada inválidos
+        body:
+          application/json:
+            type: ErrorResponse
+      403:
+        description: La ausencia no pertenece al personId recibido
+        body:
+          application/json:
+            type: ErrorResponse
+      409:
+        description: La ausencia no está pendiente (AWAITING) y no es editable
+        body:
+          application/json:
+            type: ErrorResponse
+      500:
+        description: Error interno del servidor
+        body:
+          application/json:
+            type: ErrorResponse
+
+  /schedule:
+    get:
+      displayName: Agenda de vacaciones del empleado
+      description: |
+        Retorna todas las ausencias agendadas del empleado desde Oracle HCM.
+      (operationId): getVacationSchedule
+      queryParameters:
+        personId:
+          type: string
+          required: true
+          description: PersonId del empleado en Oracle HCM
+          example: "300000000000101"
+      responses:
+        200:
+          description: Lista de ausencias agendadas
+          body:
+            application/json:
+              type: VacationScheduleItem[]
+        404:
+          description: No se encontraron registros
+          body:
+            application/json:
+              type: ErrorResponse
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+
+  /details:
+    get:
+      displayName: Desglose de días de una ausencia
+      description: |
+        Retorna la cabecera de la ausencia y `days`, con el desglose individual
+        de fecha, duración, horario y tipo de turno. Si Oracle no tiene detalles,
+        `days` es un arreglo vacío.
+      (operationId): getVacationDetails
+      queryParameters:
+        absenceId:
+          type: string
+          required: true
+          description: ID de la ausencia (PersonAbsenceEntryId)
+          example: "300004865787766"
+        personId:
+          type: string
+          required: false
+          description: PersonId del empleado
+          example: "300000000000101"
+        limit:
+          type: integer
+          required: false
+          default: 60
+          minimum: 1
+          description: Cantidad máxima de elementos en el arreglo days
+          example: 60
+        offset:
+          type: integer
+          required: false
+          default: 0
+          minimum: 0
+          description: Desplazamiento dentro del arreglo days ordenado
+          example: 0
+      responses:
+        200:
+          description: Detalle de días obtenido correctamente
+          body:
+            application/json:
+              type: VacationDetailResponse
+        404:
+          description: No se encontró el detalle para el ID proporcionado
+          body:
+            application/json:
+              type: ErrorResponse
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+
+  /types:
+    get:
+      displayName: Tipos de ausencia disponibles
+      description: |
+        Retorna los tipos de ausencia disponibles para el empleado con su balance de días.
+      (operationId): getVacationTypes
+      queryParameters:
+        personId:
+          type: string
+          required: true
+          description: PersonId del empleado
+          example: "300000000000101"
+        assignmentId:
+          type: string
+          required: false
+          description: AssignmentId del empleado
+          example: "300000000000201"
+        legalEntityId:
+          type: string
+          required: false
+          description: LegalEntityId del empleado
+          example: "300000002909032"
+        withBalances:
+          type: boolean
+          required: false
+          default: false
+          description: |
+            true → cada tipo incluye diasDisponibles y fechaLimite. Tipos y planBalances se consultan una
+            sola vez y en paralelo; el saldo proyectado de cada tipo, en paralelo.
+      responses:
+        200:
+          description: Catálogo de tipos de ausencia
+          body:
+            application/json:
+              type: AbsenceType[]
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+
+  /action:
+    patch:
+      displayName: Aprobar o rechazar una solicitud de vacaciones
+      description: |
+        Envía la acción de aprobación o rechazo de una solicitud de vacaciones en Oracle HCM.
+      (operationId): vacationAction
+      body:
+        application/json:
+          type: VacationActionRequest
+      responses:
+        200:
+          description: Acción ejecutada correctamente
+          body:
+            application/json:
+              type: SaveResponse
+        400:
+          description: Datos de entrada inválidos
+          body:
+            application/json:
+              type: ErrorResponse
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+
+  /overlaps:
+    get:
+      displayName: Empalmes de ausencias del colaborador
+      description: |
+        Consulta Oracle BI Publisher (SOAP) para obtener los empalmes de ausencias
+        de un colaborador con otros empleados del mismo equipo (mismo manager).
+        Usado por el BAPI cuando role=MANAGER o role=SUBSTITUTE para marcar ver_marca e idu_marca.
+      (operationId): getVacationOverlaps
+      queryParameters:
+        personId:
+          type: string
+          required: true
+          description: PersonId del colaborador cuyo summary se consulta
+          example: "300000000000101"
+        managerId:
+          type: string
+          required: true
+          description: PersonId del manager (o personIdGerente para sustitutos)
+          example: "300000000000102"
+      responses:
+        200:
+          description: Lista de empalmes obtenida correctamente
+          body:
+            application/json:
+              type: object
+              properties:
+                data:
+                  type: object
+                  properties:
+                    response:
+                      type: array
+                      items:
+                        type: object
+                        properties:
+                          iduFolio:
+                            type: string
+                            example: "300004870930803"
+                          idAbsence:
+                            type: string
+                            example: "300004870930900"
+                          personIdMarca:
+                            type: string
+                            example: "300000000000105"
+                          nomEmpmarca:
+                            type: string
+                            example: "Colaborador Ejemplo Dos"
+                          numEmpmarca:
+                            type: string
+                            example: "90000002"
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+
+  /{absenceId}:
+    uriParameters:
+      absenceId:
+        type: string
+        description: ID de la ausencia a eliminar (PersonAbsenceEntryId)
+        example: "300004865787766"
+    delete:
+      displayName: Eliminar una solicitud de vacaciones
+      description: |
+        Elimina un registro de ausencia en Oracle HCM usando el API batch.
+        Actualiza el absenceStatusCd a ORA_WITHDRAWN.
+      (operationId): deleteVacation
+      queryParameters:
+        personId:
+          type: string
+          required: false
+          description: PersonId del dueño de la ausencia (lo envía BAPI con el usuario del token)
+          example: "300000000000101"
+      responses:
+        200:
+          description: Vacaciones eliminadas correctamente
+          body:
+            application/json:
+              type: SaveResponse
+        404:
+          description: Ausencia no encontrada
+          body:
+            application/json:
+              type: ErrorResponse
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+
+  /cancel:
+    post:
+      displayName: Cancelar una solicitud de vacaciones (síncrono)
+      description: |
+        Cancela una o varias ausencias en Oracle HCM (Batch API, absenceStatusCd=ORA_WITHDRAWN).
+        SÍNCRONO (sin jobs): espera el batch y responde el resultado real (SUCCESS + canceladas)
+        o el error real de Oracle. Notificación de éxito VACACION_CANCELADA (async).
+        IMPORTANTE: personId es OBLIGATORIO en cada elemento.
+      (operationId): cancelVacation
+      body:
+        application/json:
+          description: |
+            Acepta un objeto único { personId, absenceId, des_comentario } O un array
+            de objetos para cancelación batch (Oracle Batch API). personId es OBLIGATORIO.
+            Sin type estricto para permitir objeto-o-array (la validación de personId la hace el flujo).
+          example: |
+            [{"personId": "300000000000101", "absenceId": "300004870918664", "des_comentario": "No hay permisos"}]
+      responses:
+        200:
+          description: Cancelación ejecutada correctamente en Oracle HCM (SUCCESS + canceladas)
+          body:
+            application/json:
+              type: SaveResponse
+        400:
+          description: Datos de entrada inválidos
+          body:
+            application/json:
+              type: ErrorResponse
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+
+  /balance:
+    post:
+      displayName: Consultar balance de vacaciones
+      description: |
+        Consulta el balance de días disponibles para un tipo de ausencia en Oracle HCM.
+      (operationId): getVacationBalance
+      body:
+        application/json:
+          type: VacationBalanceRequest
+      responses:
+        200:
+          description: Balance obtenido correctamente
+          body:
+            application/json:
+              type: object
+              properties:
+                days:
+                  type: number
+                  example: 5
+                fechaLimite:
+                  type: string
+                  required: false
+                  description: Último día (yyyy-MM-dd) en que se pueden usar los días de este tipo, según el periodo del plan en HCM
+                  example: "2027-10-23"
+                absenceTypeName:
+                  type: string
+                  required: false
+                planName:
+                  type: string
+                  required: false
+                planPeriodStartDate:
+                  type: string
+                  required: false
+                planPeriodEndDate:
+                  type: string
+                  required: false
+        400:
+          description: Datos de entrada inválidos
+          body:
+            application/json:
+              type: ErrorResponse
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+
+    /add:
+      post:
+        displayName: Agregar días adicionales al plan de vacaciones
+        description: |
+          Envía una solicitud a Oracle HCM para ajustar el plan de acumulación de vacaciones.
+          Se usa para asignar días adicionales a un empleado.
+        (operationId): addVacationBalance
+        body:
+          application/json:
+            type: BalanceAddRequest
+        responses:
+          202:
+            description: Ajuste iniciado correctamente en Oracle HCM
+            body:
+              application/json:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: In Progress
+                  message:
+                    type: string
+                    example: Solicitud de ajuste enviada a Oracle
+          400:
+            description: Datos de entrada inválidos
+            body:
+              application/json:
+                type: ErrorResponse
+          500:
+            description: Error interno del servidor
+            body:
+              application/json:
+                type: ErrorResponse
+
+# ─────────────────────────────────────────────
+# CATALOGS (combos de Reportes)
+# ─────────────────────────────────────────────
+/reports:
+  /general:
+    get:
+      displayName: Reporte general de vacaciones (18 columnas)
+      description: |
+        Reporte BI Publisher Reporte_REP.xdo al corte indicado. Filtros opcionales por
+        empresa, dirección y departamento (OrganizationId de /catalog/*). Paginado.
+      (operationId): getReportGeneral
+      queryParameters:
+        date:
+          type: date-only
+          required: true
+          description: Fecha de corte (hoy o anterior)
+        companyId:
+          type: string
+          required: false
+        directionId:
+          type: string
+          required: false
+        departmentId:
+          type: string
+          required: false
+        limit:
+          type: integer
+          required: false
+          minimum: 1
+          maximum: 1000
+        offset:
+          type: integer
+          required: false
+          minimum: 0
+      responses:
+        200:
+          description: Página del reporte
+          body:
+            application/json:
+              type: ReportPage
+        400:
+          description: Parámetros inválidos
+          body:
+            application/json:
+              type: ErrorResponse
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+    /export:
+      get:
+        displayName: Exportar reporte general (archivo completo)
+        description: |
+          Mismo reporte sin paginar (tope bip.report.export.maxRows). BI Publisher genera el
+          archivo en el formato pedido y se devuelve binario con Content-Disposition.
+        (operationId): exportReportGeneral
+        queryParameters:
+          date:
+            type: date-only
+            required: true
+          companyId:
+            type: string
+            required: false
+          directionId:
+            type: string
+            required: false
+          departmentId:
+            type: string
+            required: false
+          format:
+            type: string
+            enum: [csv, xlsx]
+            default: csv
+            required: false
+        responses:
+          200:
+            description: Archivo del reporte
+            body:
+              text/csv:
+                type: file
+              application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+                type: file
+          400:
+            description: Parámetros inválidos
+            body:
+              application/json:
+                type: ErrorResponse
+          500:
+            description: Error interno del servidor
+            body:
+              application/json:
+                type: ErrorResponse
+  /terminations:
+    get:
+      displayName: Reporte de vacaciones pendientes de bajas (7 columnas)
+      description: |
+        Reporte BI Publisher liquidaciones/Bajas_REP.xdo. Se filtra por número de
+        colaborador o por rango de fecha de baja (no ambos). Paginado.
+      (operationId): getReportTerminations
+      queryParameters:
+        employeeNumber:
+          type: string
+          required: false
+        startDate:
+          type: date-only
+          required: false
+        endDate:
+          type: date-only
+          required: false
+        limit:
+          type: integer
+          required: false
+          minimum: 1
+          maximum: 1000
+        offset:
+          type: integer
+          required: false
+          minimum: 0
+      responses:
+        200:
+          description: Página del reporte
+          body:
+            application/json:
+              type: ReportPage
+        400:
+          description: Parámetros inválidos
+          body:
+            application/json:
+              type: ErrorResponse
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+
+    /export:
+      get:
+        displayName: Exportar reporte de bajas (archivo completo)
+        description: |
+          Mismo reporte sin paginar (tope bip.report.export.maxRows). BI Publisher genera el
+          archivo en el formato pedido y se devuelve binario con Content-Disposition.
+        (operationId): exportReportTerminations
+        queryParameters:
+          employeeNumber:
+            type: string
+            required: false
+          startDate:
+            type: date-only
+            required: false
+          endDate:
+            type: date-only
+            required: false
+          format:
+            type: string
+            enum: [csv, xlsx]
+            default: csv
+            required: false
+        responses:
+          200:
+            description: Archivo del reporte
+            body:
+              text/csv:
+                type: file
+              application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+                type: file
+          400:
+            description: Parámetros inválidos
+            body:
+              application/json:
+                type: ErrorResponse
+          500:
+            description: Error interno del servidor
+            body:
+              application/json:
+                type: ErrorResponse
+/catalog:
+  /legal-employers:
+    get:
+      displayName: Catálogo de empresas
+      description: |
+        Empresas (legal employers) de México desde Oracle HCM legalEmployersLov
+        (LegislationCode='MX'). Llena el combo Empresa de Reportes.
+      (operationId): getCatalogLegalEmployers
+      responses:
+        200:
+          description: Lista de empresas ordenada por nombre
+          body:
+            application/json:
+              type: CatalogItem[]
+              example:
+                value:
+                  - id: "300000002909032"
+                    name: "COPPEL SA DE CV"
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+  /directions:
+    get:
+      displayName: Catálogo de direcciones
+      description: |
+        Direcciones desde Oracle HCM organizations (ClassificationCode=HCM_DIVISION, todas las páginas).
+        companyId se acepta para la cascada; Oracle no expone la relación con la empresa,
+        por lo que hoy se devuelve el catálogo completo.
+      (operationId): getCatalogDirections
+      queryParameters:
+        companyId:
+          type: string
+          required: false
+          description: OrganizationId de la empresa seleccionada (reservado para filtrar)
+      responses:
+        200:
+          description: Lista de direcciones ordenada por nombre
+          body:
+            application/json:
+              type: CatalogItem[]
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+  /departments:
+    get:
+      displayName: Catálogo de departamentos
+      description: |
+        Departamentos desde Oracle HCM organizations (ClassificationCode=DEPARTMENT, todas las páginas).
+        companyId / directionId se aceptan para la cascada (reservados para filtrar).
+      (operationId): getCatalogDepartments
+      queryParameters:
+        companyId:
+          type: string
+          required: false
+          description: OrganizationId de la empresa seleccionada (reservado para filtrar)
+        directionId:
+          type: string
+          required: false
+          description: OrganizationId de la dirección seleccionada (reservado para filtrar)
+      responses:
+        200:
+          description: Lista de departamentos ordenada por nombre
+          body:
+            application/json:
+              type: CatalogItem[]
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+
+# ─────────────────────────────────────────────
+# WORKERS
+# ─────────────────────────────────────────────
+/terminations:
+  /{employeeNumber}/pending-days:
+    uriParameters:
+      employeeNumber:
+        type: string
+        pattern: ^\d{1,30}$
+    get:
+      displayName: Días pendientes del excolaborador (RF26)
+      description: |
+        Saldo de vacaciones NO gozadas a la fecha de baja, para el Sistema de Liquidaciones:
+        aniversario cumplido + periodos anteriores dentro de la vigencia legal (18 meses desde
+        su generación) + días adicionales. Sin Beneficio Directivo. 404 si el número no tiene
+        una baja activa.
+      (operationId): getTerminationPendingDays
+      responses:
+        200:
+          body:
+            application/json:
+              example: |
+                { "numeroEmpleado": "90000003", "personId": "300000000000001", "nombre": "Nombre Apellido", "fechaBaja": "2026-11-14", "fechaAniversario": "2026-03-01", "fechaLimiteAnteriores": "2026-08-31", "diasAniversario": 12, "diasPeriodosAnteriores": 0, "diasAdicionales": 2, "totalPendientes": 14, "incluyeBeneficioDirectivo": false }
+        404:
+          body:
+            application/json:
+              type: ErrorResponse
+
+/jobs:
+  /autoapproval:
+    post:
+      displayName: Ejecutar autoaprobación (RF7)
+      description: |
+        Disparo manual de la autoaprobación (el scheduler corre a las 00:05 y 07:00 CDMX).
+        dryRun=true (default) solo lista las candidatas: solicitudes PENDIENTES cuyo primer día
+        ya llegó, con su jefe de línea. dryRun=false las envía a aprobación con el flujo de
+        PATCH /vacations/action. date permite simular otro "hoy".
+      (operationId): runAutoApproval
+      queryParameters:
+        dryRun:
+          type: boolean
+          required: false
+          default: true
+        date:
+          type: date-only
+          required: false
+        from:
+          type: date-only
+          required: false
+          description: Solo pruebas. Inicio de la ventana; ignora goLiveDate y lookbackDays.
+        employeeNumber:
+          type: string
+          required: false
+          description: Solo pruebas. Procesa únicamente las solicitudes de este colaborador.
+      responses:
+        200:
+          description: Resumen de la corrida
+          body:
+            application/json:
+              example: |
+                { "corrida": "MANUAL120501", "dryRun": true, "desde": "2026-11-21", "hasta": "2026-11-21", "resumen": { "candidatas": 1, "despachadas": 0, "omitidas": 0, "sinJefe": 0, "errores": 0 }, "candidatas": [] }
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+
+  /team-kpis:
+    post:
+      displayName: Generar foto de KPIs de Estructura
+      description: |
+        Disparo manual (el scheduler corre cada hora de 06:00 a 22:00 CDMX). Consulta BIP
+        Team-KPIs_REP (una fila por gerente) y actualiza team_kpis_snapshot en Postgres.
+      (operationId): runTeamKpis
+      responses:
+        200:
+          description: Resumen de la corrida
+          body:
+            application/json:
+              example: |
+                { "asOf": "2026-12-01T10:00:00.000-06:00", "gerentes": 18250, "eliminados": 12, "ms": 41200 }
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+
+/workers:
+  /by-email:
+    get:
+      displayName: Empleado por correo
+      description: |
+        Resuelve el correo del usuario (upn del token de Entra ID) a su PersonNumber en
+        Oracle HCM publicWorkers. Busca por WorkEmail y, si no hay resultado, por Username.
+        workerNumber = número de empleado (el del token/Graph); en altas HCM difiere del
+        PersonNumber (100…). Si Oracle no lo trae, se regresa el PersonNumber.
+        Si el filtro devuelve más de un empleado se considera no encontrado (found=false).
+      (operationId): getWorkerByEmail
+      queryParameters:
+        email:
+          type: string
+          required: true
+          example: "usuario@coppel.com"
+      responses:
+        200:
+          description: Resultado de la búsqueda (found=false si no existe)
+          body:
+            application/json:
+              example: |
+                { "found": true, "personId": "300000000000101", "personNumber": "90000001", "workerNumber": "90000001", "displayName": "Nombre Apellido", "workEmail": "usuario@coppel.com", "matchedBy": "WorkEmail" }
+        400:
+          description: email faltante o con formato inválido
+          body:
+            application/json:
+              type: ErrorResponse
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+  /search:
+    get:
+      displayName: Buscar empleados
+      description: |
+        Búsqueda de empleados en Oracle HCM usando allReports del gerente.
+        Permite filtrar por PersonNumber o DisplayName (mutuamente excluyentes),
+        opcionalmente por DepartmentId. Soporta paginación.
+      (operationId): searchWorkers
+      queryParameters:
+        personId:
+          type: string
+          required: true
+          description: PersonId del gerente
+          example: "300000000000101"
+        assignmentId:
+          type: string
+          required: true
+          description: AssignmentId del gerente
+          example: "300000000000201"
+        personNumber:
+          type: string
+          required: false
+          description: Filtro por número de persona (LIKE)
+          example: "31962"
+        displayName:
+          type: string
+          required: false
+          description: Filtro por nombre (LIKE). Mutuamente excluyente con personNumber.
+          example: "Juan"
+        departmentId:
+          type: string
+          required: false
+          description: Filtro adicional por departamento
+          example: "300000000123456"
+        limit:
+          type: integer
+          required: false
+          default: 25
+          example: 25
+        offset:
+          type: integer
+          required: false
+          default: 0
+          example: 0
+      responses:
+        200:
+          description: Resultados de búsqueda
+          body:
+            application/json:
+              example: |
+                {
+                  "data": { "response": { "clv_mensaje": "0", "empleados": [], "des_mensaje": "" } },
+                  "meta": { "status": "SUCCESS" }
+                }
+        400:
+          description: Parámetros requeridos faltantes
+          body:
+            application/json:
+              type: ErrorResponse
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+
+# ─────────────────────────────────────────────
+# TEAM
+# ─────────────────────────────────────────────
+/team:
+  /employee/photo:
+    get:
+      displayName: Obtener foto de empleado
+      description: |
+        Lazy load de foto de perfil desde Oracle HCM personImages.
+        Se llama independiente del listado de equipo para evitar que la foto
+        ralentice la carga principal (get-team-data).
+      (operationId): getTeamEmployeePhoto
+      queryParameters:
+        personId:
+          type: string
+          required: true
+          description: PersonId del empleado
+          example: "300000000000101"
+      responses:
+        200:
+          description: Foto del empleado en base64
+          body:
+            application/json:
+              example: |
+                { "personId": "300000000000101", "photo": "/9j/4AAQ..." }
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+
+  /kpis:
+    get:
+      displayName: KPIs de Estructura del gerente
+      description: |
+        Lee la foto de team_kpis_snapshot (una fila por gerente). total = todo el subárbol;
+        activos = total - enVacaciones; proximas7d = salidas de mañana a hoy+7. Si aún no hay foto responde 200 con null.
+      (operationId): getTeamKpis
+      queryParameters:
+        managerId:
+          type: string
+          required: true
+          description: PersonId del gerente
+          example: "300000000000101"
+      responses:
+        200:
+          description: KPIs del gerente
+          body:
+            application/json:
+              example: |
+                { "managerId": "300000000000101", "total": 3, "activos": 3, "enVacaciones": 0, "proximas7d": 1, "asOf": "2026-12-01T10:00:00" }
+        400:
+          description: managerId inválido
+          body:
+            application/json:
+              type: ErrorResponse
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+
+  /data:
+    get:
+      displayName: Datos del equipo (BIP SOAP)
+      description: |
+        Consulta Oracle BI Publisher (SOAP) con un query SQL consolidado para obtener
+        ausencias del equipo con foto de perfil. Reemplaza el patrón N+1 REST calls.
+        Soporta filtros opcionales: mes/año, personId específico, estatus.
+      (operationId): getTeamData
+      queryParameters:
+        managerId:
+          type: string
+          required: true
+          description: PersonId del gerente
+          example: "300000000000101"
+        month:
+          type: integer
+          required: false
+          description: Mes a filtrar (1-12)
+          example: 7
+        year:
+          type: integer
+          required: false
+          description: Año a filtrar
+          example: 2026
+        personId:
+          type: string
+          required: false
+          description: Filtrar por un empleado específico
+          example: "300000012345678"
+        status:
+          type: string
+          required: false
+          description: Filtrar por estatus de ausencia (SUBMITTED, APPROVED, etc.)
+          example: SUBMITTED
+      responses:
+        200:
+          description: Datos del equipo obtenidos correctamente
+          body:
+            application/json:
+              type: TeamDataItem[]
+        500:
+          description: Error interno del servidor
+          body:
+            application/json:
+              type: ErrorResponse
+
+/security:
+  /reports:
+    get:
+      displayName: ¿Es reporte?
+      description: |
+        Indica si targetPersonId aparece en allReports (directos e indirectos) de alguna
+        asignación de managerPersonId. Lo usa bapi para autorizar lecturas y acciones.
+      queryParameters:
+        managerPersonId: { type: string, required: true, example: "300000000000102" }
+        targetPersonId:  { type: string, required: false, example: "300000000000101" }
+        targetDepartmentId: { type: string, required: false, description: "Departamento en allReportsDepartments", example: "300000012345678" }
+      responses:
+        200:
+          body:
+            application/json:
+              example: |
+                { "managerPersonId": "300000000000102", "target": "300000000000101", "isReport": true }
+  /absence:
+    get:
+      displayName: Dueño y estado de una ausencia
+      description: Dueño (personId) y estatus en Oracle de una ausencia; 404 si no existe.
+      queryParameters:
+        absenceId: { type: string, required: true, example: "300004930905290" }
+      responses:
+        200:
+          body:
+            application/json:
+              example: |
+                { "absenceId": "300004930905290", "personId": "300000000000101", "dispStatus": "AWAITING", "approvalStatus": "AWAITING", "absenceStatus": "SUBMITTED" }
+  /line-manager:
+    get:
+      displayName: Jefe de línea
+      description: Jefe de línea vigente de personId (null si Oracle no lo tiene).
+      queryParameters:
+        personId: { type: string, required: true, example: "300000000000101" }
+      responses:
+        200:
+          body:
+            application/json:
+              example: |
+                { "personId": "300000000000101", "lineManagerPersonId": "300000000000102" }

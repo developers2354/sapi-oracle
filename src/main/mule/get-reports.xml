@@ -1,0 +1,511 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:compression="http://www.mulesoft.org/schema/mule/compression"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/compression http://www.mulesoft.org/schema/mule/compression/current/mule-compression.xsd">
+
+    <!--
+        SAPI - Reportes de vacaciones (Fase 2) vía Oracle BI Publisher (SOAP runReport).
+
+          GET /api/v1/reports/general?date=YYYY-MM-DD&companyId=&directionId=&departmentId=&limit=&offset=
+              Reporte de 18 columnas (bip.report.general.path) al corte indicado.
+          GET /api/v1/reports/terminations?employeeNumber=&startDate=&endDate=&limit=&offset=
+              Vacaciones pendientes de bajas, 7 columnas (bip.report.terminations.path).
+
+        Las validaciones de negocio (fecha obligatoria, rango vs. número de colaborador)
+        viven en BAPI; aquí sólo se arma la llamada y se normaliza la respuesta.
+
+        Respuesta: { rows: [ {...} ], limit, offset, hasMore }
+          - Las columnas se mapean POR POSICIÓN (orden del SELECT final del SQL), porque
+            BI Publisher convierte los alias con espacios/acentos en etiquetas XML no estables.
+          - hasMore: se piden limit+1 filas a BIP; si llega la extra hay otra página.
+    -->
+
+    <flow name="get-report-general-flow" doc:id="sapi-report-general-001">
+        <set-variable variableName="reportName" value="general" doc:name="Set reportName" doc:id="sapi-report-general-name-001" />
+        <set-variable variableName="reportLimit" doc:name="Set reportLimit" doc:id="sapi-report-general-limit-001"
+            value="#[output application/java --- (attributes.queryParams.limit default p('bip.report.defaultLimit')) as Number]" />
+        <set-variable variableName="reportOffset" doc:name="Set reportOffset" doc:id="sapi-report-general-offset-001"
+            value="#[output application/java --- (attributes.queryParams.offset default '0') as Number]" />
+        <set-variable variableName="bipReportPath" value="${bip.report.general.path}" doc:name="Set bipReportPath" doc:id="sapi-report-general-path-001" />
+        <!-- Se pide una fila extra para saber si hay otra página (hasMore) -->
+        <set-variable variableName="bipLimit" value="#[vars.reportLimit + 1]" doc:name="Set bipLimit" doc:id="sapi-report-general-biplimit-001" />
+
+        <flow-ref name="build-general-params-subflow" doc:name="Build General Params" doc:id="sapi-report-general-params-001" />
+
+        <flow-ref name="run-bip-report-subflow" doc:name="Run BIP Report" doc:id="sapi-report-general-run-001" />
+
+        <ee:transform doc:name="Map General Rows" doc:id="sapi-report-general-map-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+import take from dw::core::Arrays
+fun num(v) = (v default "0") as Number default 0
+var page = (vars.bipRows default []) take vars.reportLimit
+---
+{
+    rows: page map (c) -> {
+        employeeNumber:   c[0]  default "",
+        personNumber:     c[1]  default "",
+        name:             c[2]  default "",
+        hireDate:         c[3]  default "",
+        seniorityDate:    c[4]  default "",
+        company:          c[5]  default "",
+        direction:        c[6]  default "",
+        department:       c[7]  default "",
+        decisionDays:     num(c[8]),
+        executiveDays:    num(c[9]),
+        additionalDays:   num(c[10]),
+        previousDays:     num(c[11]),
+        decisionUsed:     num(c[12]),
+        executiveUsed:    num(c[13]),
+        additionalUsed:   num(c[14]),
+        previousUsed:     num(c[15]),
+        scheduledDays:    num(c[16]),
+        remainingDays:    num(c[17])
+    },
+    limit: vars.reportLimit,
+    offset: vars.reportOffset,
+    hasMore: sizeOf(vars.bipRows) > vars.reportLimit
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+    </flow>
+
+    <flow name="get-report-terminations-flow" doc:id="sapi-report-terminations-001">
+        <set-variable variableName="reportName" value="terminations" doc:name="Set reportName" doc:id="sapi-report-term-name-001" />
+        <set-variable variableName="reportLimit" doc:name="Set reportLimit" doc:id="sapi-report-term-limit-001"
+            value="#[output application/java --- (attributes.queryParams.limit default p('bip.report.defaultLimit')) as Number]" />
+        <set-variable variableName="reportOffset" doc:name="Set reportOffset" doc:id="sapi-report-term-offset-001"
+            value="#[output application/java --- (attributes.queryParams.offset default '0') as Number]" />
+        <set-variable variableName="bipReportPath" value="${bip.report.terminations.path}" doc:name="Set bipReportPath" doc:id="sapi-report-term-path-001" />
+        <set-variable variableName="bipLimit" value="#[vars.reportLimit + 1]" doc:name="Set bipLimit" doc:id="sapi-report-term-biplimit-001" />
+
+        <flow-ref name="build-terminations-params-subflow" doc:name="Build Terminations Params" doc:id="sapi-report-term-params-001" />
+
+        <flow-ref name="run-bip-report-subflow" doc:name="Run BIP Report" doc:id="sapi-report-term-run-001" />
+
+        <ee:transform doc:name="Map Terminations Rows" doc:id="sapi-report-term-map-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+import take from dw::core::Arrays
+var page = (vars.bipRows default []) take vars.reportLimit
+---
+{
+    rows: page map (c) -> {
+        employeeNumber:  c[0] default "",
+        name:            c[1] default "",
+        pendingDays:     (c[2] default "0") as Number default 0,
+        position:        c[3] default "",
+        department:      c[4] default "",
+        region:          c[5] default "",
+        terminationDate: c[6] default ""
+    },
+    limit: vars.reportLimit,
+    offset: vars.reportOffset,
+    hasMore: sizeOf(vars.bipRows) > vars.reportLimit
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+    </flow>
+
+    <!--
+        Exportación completa (archivo). BI Publisher genera el Data CSV y aquí sólo se limpia
+        (sin eco de parámetros, encabezados legibles) y se convierte al formato pedido.
+          GET /api/v1/reports/general/export?date=&companyId=&directionId=&departmentId=&format=csv|xlsx
+          GET /api/v1/reports/terminations/export?employeeNumber=&startDate=&endDate=&format=csv|xlsx
+        Tope de filas: bip.report.export.maxRows (P_LIMIT), P_OFFSET = 0.
+        vars.exportColumns: encabezados en el orden del SELECT y si la columna es numérica (xlsx).
+    -->
+    <flow name="get-report-general-export-flow" doc:id="sapi-report-general-export-001">
+        <set-variable variableName="reportName" value="general-export" doc:name="Set reportName" doc:id="sapi-report-general-export-name-001" />
+        <set-variable variableName="bipReportPath" value="${bip.report.general.path}" doc:name="Set bipReportPath" doc:id="sapi-report-general-export-path-001" />
+        <set-variable variableName="bipLimit" value="#[output application/java --- if (lower((attributes.queryParams.format default 'csv') as String) == 'xlsx') (p('bip.report.export.xlsxMaxRows') as Number) + 1 else p('bip.report.export.maxRows') as Number]" doc:name="Set bipLimit" doc:id="sapi-report-general-export-limit-001" />
+        <set-variable variableName="reportOffset" value="#[0]" doc:name="Set reportOffset" doc:id="sapi-report-general-export-offset-001" />
+        <set-variable variableName="exportFileName" doc:name="Set exportFileName" doc:id="sapi-report-general-export-file-001"
+            value="#[output application/java --- 'Vacaciones_' ++ ((attributes.queryParams.date default '') as String)]" />
+        <ee:transform doc:name="Set exportColumns" doc:id="sapi-report-general-export-cols-001">
+            <ee:variables>
+                <ee:set-variable variableName="exportColumns"><![CDATA[%dw 2.0
+output application/java
+---
+[
+    { label: "Número de Empleado" },
+    { label: "Número de Persona (Célula)" },
+    { label: "Nombre del Colaborador" },
+    { label: "Fecha de Ingreso" },
+    { label: "Fecha de Antigüedad" },
+    { label: "Empresa" },
+    { label: "Dirección C-LEVEL" },
+    { label: "Departamento" },
+    { label: "Días por Decisión", numeric: true },
+    { label: "Días por Beneficio Directivo", numeric: true },
+    { label: "Días Adicionales", numeric: true },
+    { label: "Días Pendientes del Año Anterior", numeric: true },
+    { label: "Disfrutados de Días por Decisión", numeric: true },
+    { label: "Disfrutados de Días por Beneficio Directivo", numeric: true },
+    { label: "Disfrutados de Días Adicionales", numeric: true },
+    { label: "Disfrutados de Días Pendientes del Año Pasado", numeric: true },
+    { label: "Días Agendados por Disfrutar", numeric: true },
+    { label: "Total de Vacaciones Pendientes", numeric: true }
+]]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <flow-ref name="build-general-params-subflow" doc:name="Build General Params" doc:id="sapi-report-general-export-params-001" />
+        <flow-ref name="export-bip-report-subflow" doc:name="Export BIP Report" doc:id="sapi-report-general-export-run-001" />
+    </flow>
+
+    <flow name="get-report-terminations-export-flow" doc:id="sapi-report-term-export-001">
+        <set-variable variableName="reportName" value="terminations-export" doc:name="Set reportName" doc:id="sapi-report-term-export-name-001" />
+        <set-variable variableName="bipReportPath" value="${bip.report.terminations.path}" doc:name="Set bipReportPath" doc:id="sapi-report-term-export-path-001" />
+        <set-variable variableName="bipLimit" value="#[output application/java --- if (lower((attributes.queryParams.format default 'csv') as String) == 'xlsx') (p('bip.report.export.xlsxMaxRows') as Number) + 1 else p('bip.report.export.maxRows') as Number]" doc:name="Set bipLimit" doc:id="sapi-report-term-export-limit-001" />
+        <set-variable variableName="reportOffset" value="#[0]" doc:name="Set reportOffset" doc:id="sapi-report-term-export-offset-001" />
+        <set-variable variableName="exportFileName" value="Vacaciones_Pendientes_Bajas" doc:name="Set exportFileName" doc:id="sapi-report-term-export-file-001" />
+        <ee:transform doc:name="Set exportColumns" doc:id="sapi-report-term-export-cols-001">
+            <ee:variables>
+                <ee:set-variable variableName="exportColumns"><![CDATA[%dw 2.0
+output application/java
+---
+[
+    { label: "Número del Colaborador" },
+    { label: "Nombre del Colaborador" },
+    { label: "Días de Vacaciones Pendientes", numeric: true },
+    { label: "Posición" },
+    { label: "Departamento" },
+    { label: "Región" },
+    { label: "Fecha de Baja del Colaborador" }
+]]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <flow-ref name="build-terminations-params-subflow" doc:name="Build Terminations Params" doc:id="sapi-report-term-export-params-001" />
+        <flow-ref name="export-bip-report-subflow" doc:name="Export BIP Report" doc:id="sapi-report-term-export-run-001" />
+    </flow>
+
+    <!-- Parámetros BIP del reporte general. Entrada: attributes.queryParams, vars.bipLimit, vars.reportOffset -->
+    <sub-flow name="build-general-params-subflow" doc:id="sapi-build-general-params-001">
+        <ee:transform doc:name="Build General Params" doc:id="sapi-build-general-params-tx-001">
+            <ee:variables>
+                <ee:set-variable variableName="bipParams"><![CDATA[%dw 2.0
+output application/java
+var q = attributes.queryParams
+fun opt(name, value) = if (isEmpty((value default "") as String)) [] else [{ name: name, value: value as String }]
+---
+[ { name: "P_FECHA_CORTE", value: (q.date as Date) as String { format: p('bip.report.dateFormat') } } ]
+  ++ opt("P_EMPRESA",      q.companyId)
+  ++ opt("P_DIRECCION",    q.directionId)
+  ++ opt("P_DEPARTAMENTO", q.departmentId)
+  ++ [ { name: "P_LIMIT",  value: vars.bipLimit as String },
+       { name: "P_OFFSET", value: vars.reportOffset as String } ]]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+    </sub-flow>
+
+    <!-- Parámetros BIP del reporte de bajas. Entrada: attributes.queryParams, vars.bipLimit, vars.reportOffset -->
+    <sub-flow name="build-terminations-params-subflow" doc:id="sapi-build-term-params-001">
+        <ee:transform doc:name="Build Terminations Params" doc:id="sapi-build-term-params-tx-001">
+            <ee:variables>
+                <ee:set-variable variableName="bipParams"><![CDATA[%dw 2.0
+output application/java
+var q = attributes.queryParams
+fun opt(name, value) = if (isEmpty((value default "") as String)) [] else [{ name: name, value: value as String }]
+fun optDate(name, value) = if (isEmpty((value default "") as String)) []
+    else [{ name: name, value: (value as Date) as String { format: p('bip.report.dateFormat') } }]
+---
+opt("p_worker_number", q.employeeNumber)
+  ++ optDate("p_start_date", q.startDate)
+  ++ optDate("p_end_date",   q.endDate)
+  ++ [ { name: "p_limit",  value: vars.bipLimit as String },
+       { name: "p_offset", value: vars.reportOffset as String } ]]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+    </sub-flow>
+
+    <!--
+        Pide el reporte a BIP como Data CSV, quita las columnas de eco de parámetros (P_*),
+        pone encabezados legibles y lo devuelve como archivo csv (default) o xlsx.
+        Entrada: vars.reportName, vars.bipReportPath, vars.bipParams, vars.exportFileName,
+                 vars.exportColumns, query format
+        Salida : payload (archivo con su MIME) + vars.outboundHeaders (Content-Disposition)
+
+        Memoria: el CSV de BIP se lee en streaming, fila por fila, y la salida la guarda Mule en un buffer en disco; no se arma la
+        lista completa en memoria (200 mil filas tumbaban la JVM). El XLSX no se puede escribir
+        en streaming: se pide a BIP como máximo bip.report.export.xlsxMaxRows + 1 filas y, si
+        las rebasa, se responde 400 para que se descargue en CSV o con filtros.
+    -->
+    <sub-flow name="export-bip-report-subflow" doc:id="sapi-export-bip-report-001">
+        <set-variable variableName="exportFormat" doc:name="Set exportFormat" doc:id="sapi-export-bip-format-001"
+            value="#[output application/java --- lower((attributes.queryParams.format default 'csv') as String)]" />
+        <set-variable variableName="bipFormat" value="csv" doc:name="Set bipFormat" doc:id="sapi-export-bip-bipformat-001" />
+        <set-variable variableName="startReport" value="#[(now() as DateTime)]" doc:name="Set startReport" doc:id="sapi-export-bip-start-001" />
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-export-bip-log-start-001"
+            message='#[output application/java --- "Executing | " ++ flow.name ++ " | report=" ++ (vars.reportName default "") ++ " | format=" ++ vars.exportFormat ++ " | params=" ++ write((vars.bipParams default []) map ((p) -> p.name ++ "=" ++ p.value), "application/json")]' />
+
+        <flow-ref name="call-bip-soap-subflow" doc:name="Call BI Publisher" doc:id="sapi-export-bip-call-001" />
+
+        <!-- Una sola copia del CSV (binario decodificado); el sobre SOAP se libera enseguida. -->
+        <ee:transform doc:name="Decodificar CSV de BIP" doc:id="sapi-export-bip-decode-001">
+            <ee:variables>
+                <ee:set-variable variableName="exportCsv"><![CDATA[%dw 2.0
+output application/java
+import fromBase64 from dw::core::Binaries
+ns soap http://schemas.xmlsoap.org/soap/envelope/
+ns pub http://xmlns.oracle.com/oxp/service/PublicReportService
+var raw = vars.bipResponse.soap#Envelope.soap#Body.pub#runReportResponse.pub#runReportReturn.pub#reportBytes as String default ""
+---
+if (raw == "") null else fromBase64(raw)]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+        <remove-variable variableName="bipResponse" doc:name="Liberar sobre SOAP" doc:id="sapi-export-bip-free-soap-001" />
+        <remove-variable variableName="bipMessage" doc:name="Liberar respuesta BIP" doc:id="sapi-export-bip-free-msg-001" />
+        <logger level="INFO" doc:name="LOG Timing BIP" doc:id="sapi-export-bip-timing-bip-001"
+            message='#[%dw 2.0
+output application/java
+---
+"[TIMING] " ++ flow.name ++ " | report=" ++ (vars.reportName default "") ++ " | BIP respondió en " ++ ((((now() as DateTime) - vars.startReport) as Number {unit: "milliseconds"}) as String) ++ "ms"]' />
+
+        <choice doc:name="Formato de salida" doc:id="sapi-export-bip-format-choice-001">
+            <when expression="#[vars.exportCsv == null]">
+                <set-payload value="" mimeType="text/csv; charset=UTF-8" doc:name="Sin registros" doc:id="sapi-export-bip-empty-001" />
+            </when>
+            <when expression="#[vars.exportFormat == 'xlsx']">
+                <ee:transform doc:name="CSV de BIP a filas" doc:id="sapi-export-bip-rows-001">
+                    <ee:variables>
+                        <ee:set-variable variableName="exportRows"><![CDATA[%dw 2.0
+output application/java
+import try from dw::Runtime
+var cols = vars.exportColumns default []
+// BIP antepone el eco de los parámetros (P_LIMIT, P_FECHA_CORTE, ...): se descartan.
+fun isParam(k) = upper((k as String) replace /^﻿/ with "") startsWith "P_"
+fun cell(c, v) = if (c.numeric default false) (try(() -> v as Number).result default v) else (v default "")
+---
+read(vars.exportCsv, "application/csv", { header: true }) map (r) -> do {
+    var vals = (r filterObject ((v, k) -> !isParam(k))) pluck $
+    ---
+    { (cols map (c, i) -> { (c.label): cell(c, vals[i]) }) }
+}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+                <remove-variable variableName="exportCsv" doc:name="Liberar CSV" doc:id="sapi-export-bip-free-csv-001" />
+                <choice doc:name="¿Cabe en Excel?" doc:id="sapi-export-bip-xlsx-cap-001">
+                    <when expression="#[sizeOf(vars.exportRows) &gt; (p('bip.report.export.xlsxMaxRows') as Number)]">
+                        <raise-error type="APP:BAD_REQUEST" doc:name="Raise Excel demasiado grande" doc:id="sapi-export-bip-xlsx-cap-raise-001"
+                            description="#['El reporte tiene más de ' ++ p('bip.report.export.xlsxMaxRows') ++ ' registros y no se puede generar en Excel. Descárgalo en CSV o filtra por dirección o departamento.']" />
+                    </when>
+                </choice>
+                <ee:transform doc:name="Escribir XLSX" doc:id="sapi-export-bip-xlsx-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/xlsx header=true
+---
+{ "Reporte": vars.exportRows }]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+                <remove-variable variableName="exportRows" doc:name="Liberar filas" doc:id="sapi-export-bip-free-001" />
+                <set-payload value="#[payload]" mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" doc:name="MIME xlsx" doc:id="sapi-export-bip-xlsx-mime-001" />
+            </when>
+            <otherwise>
+                <ee:transform doc:name="Escribir CSV (streaming)" doc:id="sapi-export-bip-csv-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+// deferred=false: el CSV se escribe aquí mismo (fila por fila al buffer de Mule). En modo diferido
+// se escribía después de terminar el flujo, cuando vars.exportCsv ya estaba cerrado → 500.
+output application/csv header=true, quoteValues=true, deferred=false
+var cols = vars.exportColumns default []
+// BIP antepone el eco de los parámetros (P_LIMIT, P_FECHA_CORTE, ...): se descartan.
+fun isParam(k) = upper((k as String) replace /^﻿/ with "") startsWith "P_"
+---
+read(vars.exportCsv, "application/csv", { header: true, streaming: true }) map (r) -> do {
+    var vals = (r filterObject ((v, k) -> !isParam(k))) pluck $
+    ---
+    { (cols map (c, i) -> { (c.label): vals[i] default "" }) }
+}]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+                <remove-variable variableName="exportCsv" doc:name="Liberar CSV" doc:id="sapi-export-bip-free-csv-002" />
+                <set-payload value="#[payload]" mimeType="text/csv; charset=UTF-8" doc:name="MIME csv" doc:id="sapi-export-bip-csv-mime-001" />
+            </otherwise>
+        </choice>
+
+        <set-variable variableName="outboundHeaders" doc:name="Set File Headers" doc:id="sapi-export-bip-headers-001"
+            value="#[output application/java --- { 'Content-Disposition': 'attachment; filename=&quot;' ++ vars.exportFileName ++ '.' ++ vars.exportFormat ++ '&quot;' }]" />
+
+        <logger level="INFO" doc:name="LOG Timing BIP Export" doc:id="sapi-export-bip-timing-001"
+            message='#[%dw 2.0
+output application/java
+var ms = ((now() as DateTime) - vars.startReport) as Number {unit: "milliseconds"}
+---
+"[TIMING] " ++ flow.name ++ " | report=" ++ (vars.reportName default "") ++ " | format=" ++ vars.exportFormat ++ " | listo para enviar en " ++ ms as String ++ "ms"]' />
+    </sub-flow>
+
+    <!--
+        Ejecuta un reporte de BI Publisher y lo convierte a filas (pantalla paginada).
+        Entrada: vars.reportName, vars.bipReportPath, vars.bipParams = [{name, value}]
+        Salida : vars.bipRows = [ [col0, col1, ...] ]  (valores en el orden del SELECT)
+    -->
+    <sub-flow name="run-bip-report-subflow" doc:id="sapi-run-bip-report-001">
+        <set-variable variableName="bipFormat" value="xml" doc:name="Set bipFormat" doc:id="sapi-run-bip-format-001" />
+        <set-variable variableName="startReport" value="#[(now() as DateTime)]" doc:name="Set startReport" doc:id="sapi-run-bip-start-001" />
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-run-bip-log-start-001"
+            message='#[output application/java --- "Executing | " ++ flow.name ++ " | report=" ++ (vars.reportName default "") ++ " | params=" ++ write((vars.bipParams default []) map ((p) -> p.name ++ "=" ++ p.value), "application/json")]' />
+
+        <flow-ref name="call-bip-soap-subflow" doc:name="Call BI Publisher" doc:id="sapi-run-bip-call-001" />
+        <flow-ref name="parse-bip-rows-subflow" doc:name="Parse BIP Rows" doc:id="sapi-run-bip-parse-ref-001" />
+    </sub-flow>
+
+    <!--
+        Llamada SOAP PublicReportService.runReport.
+        Entrada: vars.bipReportPath, vars.bipParams, vars.bipFormat (xml | csv | ...)
+        Salida : vars.bipResponse (sobre SOAP con reportBytes en base64)
+    -->
+    <sub-flow name="call-bip-soap-subflow" doc:id="sapi-call-bip-soap-001">
+        <!-- Basic Auth para BI Publisher PublicReportService (mismo esquema que get-team-data) -->
+        <set-variable variableName="token" doc:name="Set BIP Basic Auth" doc:id="sapi-run-bip-auth-001"
+            value="#[%dw 2.0&#10;output application/java&#10;import toBase64 from dw::core::Binaries&#10;---&#10;'Basic ' ++ toBase64((p('bip.user') ++ ':' ++ p('bip.password')) as Binary)]" />
+
+        <ee:transform doc:name="Build SOAP Request" doc:id="sapi-run-bip-soap-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/xml writeDeclaration=true
+ns soapenv http://schemas.xmlsoap.org/soap/envelope/
+ns pub http://xmlns.oracle.com/oxp/service/PublicReportService
+---
+{
+    soapenv#Envelope: {
+        soapenv#Header: null,
+        soapenv#Body: {
+            pub#runReport: {
+                pub#reportRequest: {
+                    pub#attributeFormat: vars.bipFormat default "xml",
+                    pub#parameterNameValues: {
+                        ((vars.bipParams default []) map (item) -> pub#item: {
+                            pub#name: item.name,
+                            pub#values: { pub#item: item.value }
+                        })
+                    },
+                    pub#reportAbsolutePath: vars.bipReportPath
+                },
+                pub#userID: p('bip.user') default '',
+                pub#password: p('bip.password') default ''
+            }
+        }
+    }
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <try doc:name="Try BI Publisher" doc:id="sapi-run-bip-try-001">
+            <http:request method="POST" doc:name="POST BI Publisher SOAP" doc:id="sapi-run-bip-request-001"
+                config-ref="HTTP_Request_Oracle"
+                path="/xmlpserver/services/PublicReportService"
+                responseTimeout="${bip.report.timeoutMs}"
+                target="bipMessage" targetValue="#[message]">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Content-Type" : "text/xml;charset=UTF-8",
+    "SOAPAction"   : ""
+}]]]></http:headers>
+                <!-- BIP responde los SOAP Fault con HTTP 500: se aceptan para leer el faultstring real -->
+                <http:response-validator>
+                    <http:success-status-code-validator values="200,500" />
+                </http:response-validator>
+            </http:request>
+            <error-handler>
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                    <!-- Descompresión + log + response centralizados en handler global de sapi-oracle-main -->
+                    <set-variable variableName="oracleRawStream"        value="#[error.errorMessage.payload]" doc:name="Save BIP Error Stream" />
+                    <set-variable variableName="oracleHttpStatus"       value="#[error.errorType.identifier]" doc:name="Save BIP HTTP Status" />
+                    <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save BIP Error Description" />
+                    <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#[error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to BI Publisher: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['BI Publisher request timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <set-variable variableName="bipResponse" value="#[vars.bipMessage.payload]" doc:name="Set bipResponse" doc:id="sapi-run-bip-response-001" />
+
+        <choice doc:name="Is SOAP Fault?" doc:id="sapi-run-bip-fault-choice-001">
+            <when expression="#[vars.bipMessage.attributes.statusCode != 200]">
+                <!-- Oracle manda el cuerpo de error comprimido (gzip); si no lo está, se lee como texto -->
+                <try doc:name="Read Fault Body" doc:id="sapi-run-bip-fault-body-try-001">
+                    <set-payload value="#[vars.bipResponse]" doc:name="Set Fault Payload" doc:id="sapi-run-bip-fault-payload-001" />
+                    <compression:decompress doc:name="Decompress GZip" doc:id="sapi-run-bip-fault-gunzip-001"
+                        target="bipFaultRaw" targetValue="#[output application/java --- payload as String]">
+                        <compression:decompressor>
+                            <compression:gzip-decompressor />
+                        </compression:decompressor>
+                    </compression:decompress>
+                    <error-handler>
+                        <on-error-continue type="ANY" doc:name="Not GZip" doc:id="sapi-run-bip-fault-plain-001">
+                            <set-variable variableName="bipFaultRaw" doc:name="Plain Fault Body" doc:id="sapi-run-bip-fault-plain-var-001"
+                                value="#[%dw 2.0&#10;output application/java&#10;import try from dw::Runtime&#10;---&#10;try(() -> vars.bipResponse as String).result default '']" />
+                        </on-error-continue>
+                    </error-handler>
+                </try>
+                <set-variable variableName="bipFault" doc:name="Extract faultstring" doc:id="sapi-run-bip-fault-extract-001"
+                    value='#[%dw 2.0
+output application/java
+var raw = (vars.bipFaultRaw default "") as String
+var fault = (raw scan /(?s)&lt;(?:\w+:)?faultstring&gt;(.*?)&lt;\/(?:\w+:)?faultstring&gt;/)[0][1] default raw
+---
+if (sizeOf(fault) &gt; 2000) fault[0 to 1999] else fault]' />
+                <logger level="ERROR" doc:name="Log BIP SOAP Fault" doc:id="sapi-run-bip-fault-log-001"
+                    message='#[output application/java --- "BIP SOAP FAULT | report=" ++ (vars.reportName default "") ++ " | format=" ++ (vars.bipFormat default "xml") ++ " | params=" ++ write((vars.bipParams default []) map ((p) -> p.name ++ "=" ++ p.value), "application/json") ++ " | fault=" ++ (vars.bipFault default "")]' />
+                <set-variable variableName="oracleRawStream"        value="#[vars.bipFault]" doc:name="Save BIP Fault" doc:id="sapi-run-bip-fault-raw-001" />
+                <set-variable variableName="oracleHttpStatus"       value="INTERNAL_SERVER_ERROR" doc:name="Save BIP HTTP Status" doc:id="sapi-run-bip-fault-status-001" />
+                <set-variable variableName="oracleErrorDescription" value="#['BI Publisher: ' ++ (vars.bipFault default '')]" doc:name="Save BIP Error Description" doc:id="sapi-run-bip-fault-desc-001" />
+                <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#['BI Publisher: ' ++ (vars.bipFault default '')]" doc:name="Raise BIP Fault" doc:id="sapi-run-bip-fault-raise-001" />
+            </when>
+        </choice>
+    </sub-flow>
+
+    <!-- reportBytes (base64) → XML del reporte → filas como arreglos de valores en orden -->
+    <sub-flow name="parse-bip-rows-subflow" doc:id="sapi-parse-bip-rows-001">
+        <ee:transform doc:name="Parse BIP Rows" doc:id="sapi-run-bip-parse-001">
+            <ee:variables>
+                <ee:set-variable variableName="bipRows"><![CDATA[%dw 2.0
+output application/java
+import fromBase64 from dw::core::Binaries
+ns soap http://schemas.xmlsoap.org/soap/envelope/
+ns pub http://xmlns.oracle.com/oxp/service/PublicReportService
+
+var reportBytesRaw = vars.bipResponse.soap#Envelope.soap#Body
+    .pub#runReportResponse.pub#runReportReturn.pub#reportBytes as String default ""
+var reportXml = if (reportBytesRaw != "") read(fromBase64(reportBytesRaw), "application/xml") else {}
+// Raíz del XML del reporte: DATA_DS (data model) o ROWSET (SQL directo).
+// DATA_DS trae primero el eco de los parámetros (P_LIMIT, P_FECHA_CORTE, ...) y luego
+// una etiqueta G_n repetida por fila; ROWSET trae ROW repetida. Solo esas son filas.
+var root = reportXml[0]
+var rowList = if (root is Object)
+        (root filterObject ((value, key) -> ((key as String) startsWith "G_") or ((key as String) == "ROW"))) pluck $
+    else []
+---
+rowList map (row) -> (if (row is Object) (row pluck ((value) -> if (value is String) trim(value) else value)) else [])]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+        <remove-variable variableName="bipResponse" doc:name="Liberar sobre SOAP" doc:id="sapi-parse-bip-free-soap-001" />
+        <remove-variable variableName="bipMessage" doc:name="Liberar respuesta BIP" doc:id="sapi-parse-bip-free-msg-001" />
+
+        <logger level="INFO" doc:name="LOG Timing BIP Report" doc:id="sapi-run-bip-timing-001"
+            message='#[%dw 2.0
+output application/java
+var ms = ((now() as DateTime) - vars.startReport) as Number {unit: "milliseconds"}
+---
+"[TIMING] " ++ flow.name ++ " | report=" ++ (vars.reportName default "") ++ " | rows=" ++ (sizeOf(vars.bipRows default []) as String) ++ " | total_bip=" ++ ms as String ++ "ms"]' />
+    </sub-flow>
+
+</mule>

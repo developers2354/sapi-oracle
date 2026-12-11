@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:munit="http://www.mulesoft.org/schema/mule/munit"
+      xmlns:munit-tools="http://www.mulesoft.org/schema/mule/munit-tools"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/munit http://www.mulesoft.org/schema/mule/munit/current/mule-munit.xsd
+        http://www.mulesoft.org/schema/mule/munit-tools http://www.mulesoft.org/schema/mule/munit-tools/current/mule-munit-tools.xsd">
+
+    <munit:config name="post-vacation-save-test-config"/>
+
+    <munit:test name="oracle-gzip-octet-stream-target-capture-resolves-absence-id-test"
+                description="Los bytes gzip capturados como application/octet-stream no deben producir MULE:EXPRESSION.">
+        <munit:execution>
+            <munit:set-event doc:name="Set Raw Oracle GZip Response">
+                <munit:payload value='#[%dw 2.0
+                    import * from dw::core::Binaries
+                    output application/java
+                    ---
+                    fromBase64("H4sIAAAAAAAC/6tWKkgtKs7Pc0wqTs1LTnXNKymq9ExRslIyNgACEwsLSwNDQzMDE6VaANpfrGkqAAAA")]'
+                    mediaType="application/octet-stream"/>
+                <munit:variables>
+                    <munit:variable key="inputData" value='#[{ personId: "300000000000101" }]'/>
+                </munit:variables>
+            </munit:set-event>
+            <!-- Reproduce targetValue después de que outputMimeType neutraliza el MIME JSON incorrecto de Oracle. -->
+            <set-variable variableName="oracleResult" doc:name="Capture Oracle Response"
+                          value='#[output application/java --- {
+                              body: payload,
+                              headers: {
+                                  "content-type": "application/vnd.oracle.adf.resourceitem+json",
+                                  "content-encoding": "gzip"
+                              }
+                          }]' />
+            <flow-ref name="resolve-oracle-absence-success-response"/>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[vars.newAbsenceId]"
+                                     is="#[MunitTools::equalTo('300004889011604')]"/>
+            <munit-tools:assert-that expression="#[vars.newAbsenceIdSource]"
+                                     is="#[MunitTools::equalTo('BODY')]"/>
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="oracle-plain-json-response-resolves-absence-id-test"
+                description="La respuesta JSON como texto conserva personAbsenceEntryId.">
+        <munit:execution>
+            <munit:set-event doc:name="Set Plain JSON Response">
+                <munit:payload value="#[null]"/>
+                <munit:variables>
+                    <munit:variable key="inputData" value='#[{ personId: "300000000000101" }]'/>
+                    <munit:variable key="oracleResult" value='#[output application/java --- {
+                        body: write({ personAbsenceEntryId: "300004889011605" }, "application/json"),
+                        headers: { "content-type": "application/vnd.oracle.adf.resourceitem+json" }
+                    }]' />
+                </munit:variables>
+            </munit:set-event>
+            <flow-ref name="resolve-oracle-absence-success-response"/>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[vars.newAbsenceId]"
+                                     is="#[MunitTools::equalTo('300004889011605')]"/>
+            <munit-tools:assert-that expression="#[vars.newAbsenceIdSource]"
+                                     is="#[MunitTools::equalTo('BODY')]"/>
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="oracle-gzip-without-content-encoding-resolves-absence-id-test"
+                description="Los bytes gzip se detectan como respaldo aunque Oracle omita Content-Encoding.">
+        <munit:execution>
+            <munit:set-event doc:name="Set GZip Response">
+                <munit:payload value="#[null]"/>
+                <munit:variables>
+                    <munit:variable key="inputData" value='#[{ personId: "300000000000101" }]'/>
+                    <munit:variable key="oracleResult" value='#[%dw 2.0
+                        import * from dw::core::Binaries
+                        output application/java
+                        ---
+                        {
+                            body: fromBase64("H4sIAAAAAAAC/6tWKkgtKs7Pc0wqTs1LTnXNKymq9ExRslIyNgACEwsLSwNDQzMDE6VaANpfrGkqAAAA"),
+                            headers: {
+                                "content-type": "application/vnd.oracle.adf.resourceitem+json"
+                            }
+                        }]' />
+                </munit:variables>
+            </munit:set-event>
+            <flow-ref name="resolve-oracle-absence-success-response"/>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[vars.newAbsenceId]"
+                                     is="#[MunitTools::equalTo('300004889011604')]"/>
+            <munit-tools:assert-that expression="#[vars.newAbsenceIdSource]"
+                                     is="#[MunitTools::equalTo('BODY')]"/>
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="oracle-location-header-fallback-resolves-absence-id-test"
+                description="Location se usa cuando Oracle no entrega el identificador en el body.">
+        <munit:execution>
+            <munit:set-event doc:name="Set Location Header Response">
+                <munit:payload value="#[null]"/>
+                <munit:variables>
+                    <munit:variable key="inputData" value='#[{ personId: "300000000000101" }]'/>
+                    <munit:variable key="oracleResult" value='#[output application/java --- {
+                        body: write({}, "application/json"),
+                        headers: {
+                            Location: "https://oracle.example/hcmRestApi/resources/11.13.18.05/absences/300004889011606?onlyData=true"
+                        }
+                    }]' />
+                </munit:variables>
+            </munit:set-event>
+            <flow-ref name="resolve-oracle-absence-success-response"/>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[vars.newAbsenceId]"
+                                     is="#[MunitTools::equalTo('300004889011606')]"/>
+            <munit-tools:assert-that expression="#[vars.newAbsenceIdSource]"
+                                     is="#[MunitTools::equalTo('LOCATION')]"/>
+        </munit:validation>
+    </munit:test>
+
+</mule>

@@ -1,0 +1,178 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd">
+
+    <!--
+        SAPI-ORACLE - KPIs de la pantalla "Estructura Organizacional" (foto por gerente)
+
+          Scheduler       teamKpis.cron (cada hora 06:00-22:00 America/Mexico_City)
+          Manual (pruebas) POST /api/v1/jobs/team-kpis
+          Lectura          GET  /api/v1/team/kpis?managerId={personId}
+
+        1. Una sola consulta BIP sin parámetros (sql/oracle-bip/team-kpis-snapshot.sql) devuelve
+           una fila por gerente: TOTAL (todo su subárbol), EN_VACACIONES (hoy) y PROXIMAS_7D.
+        2. Upsert en Postgres team_kpis_snapshot por lotes y borrado de gerentes que ya no lo son
+           (as_of anterior a esta corrida).
+        3. La pantalla lee una fila por llave primaria: el costo no depende del tamaño del equipo.
+
+        Se apaga con teamKpis.enabled=false (solo el scheduler; el disparo manual sigue disponible).
+        Con clustering en CloudHub el scheduler corre en un solo nodo.
+    -->
+
+    <flow name="team-kpis-scheduler-flow" maxConcurrency="1" doc:id="sapi-kpis-sched-001">
+        <scheduler doc:name="KPIs cada hora" doc:id="sapi-kpis-sched-src-001">
+            <scheduling-strategy>
+                <cron expression="${teamKpis.cron}" timeZone="America/Mexico_City" />
+            </scheduling-strategy>
+        </scheduler>
+        <choice doc:name="¿Habilitado?" doc:id="sapi-kpis-sched-enabled-001">
+            <when expression="#[lower(p('teamKpis.enabled') default 'false') == 'true']">
+                <try doc:name="Try Run" doc:id="sapi-kpis-sched-try-001">
+                    <flow-ref name="team-kpis-run-subflow" doc:name="Foto de KPIs" doc:id="sapi-kpis-sched-ref-001" />
+                    <error-handler>
+                        <on-error-continue type="ANY" doc:name="Log Error" doc:id="sapi-kpis-sched-err-001">
+                            <logger level="ERROR" doc:id="sapi-kpis-sched-err-log-001"
+                                message='#[output application/java --- "[TEAM-KPIS] CORRIDA FALLIDA | " ++ ((error.errorType.namespace default "") ++ ":" ++ (error.errorType.identifier default "")) ++ " | " ++ (error.description default "")]' />
+                        </on-error-continue>
+                    </error-handler>
+                </try>
+            </when>
+            <otherwise>
+                <logger level="DEBUG" doc:id="sapi-kpis-sched-off-001" message="[TEAM-KPIS] deshabilitado (teamKpis.enabled=false)" />
+            </otherwise>
+        </choice>
+    </flow>
+
+    <!-- ── Disparo manual (pruebas): POST /api/v1/jobs/team-kpis ── -->
+    <flow name="team-kpis-manual-flow" maxConcurrency="1" doc:id="sapi-kpis-manual-001">
+        <flow-ref name="team-kpis-run-subflow" doc:name="Foto de KPIs" doc:id="sapi-kpis-manual-ref-001" />
+        <set-variable variableName="httpStatus" value="#[200]" doc:name="Set httpStatus" doc:id="sapi-kpis-manual-status-001" />
+    </flow>
+
+    <!-- Núcleo. Salida: payload JSON { asOf, gerentes, eliminados, ms } -->
+    <sub-flow name="team-kpis-run-subflow" doc:id="sapi-kpis-run-001">
+        <set-variable variableName="kpisStart" value="#[now()]" doc:name="Set inicio" doc:id="sapi-kpis-run-start-001" />
+        <!-- Marca de la corrida: todas las filas de esta foto llevan el mismo as_of -->
+        <set-variable variableName="kpisAsOf" value="#[output application/java --- now() as String {format: &quot;yyyy-MM-dd'T'HH:mm:ss.SSSxxx&quot;}]" doc:name="Set asOf" doc:id="sapi-kpis-run-asof-001" />
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-kpis-run-log-start-001"
+            message='#[output application/java --- "[TEAM-KPIS] INICIO | asOf=" ++ vars.kpisAsOf]' />
+
+        <set-variable variableName="reportName" value="teamKpis" doc:name="Set reportName" doc:id="sapi-kpis-run-report-001" />
+        <set-variable variableName="bipReportPath" value="${bip.report.teamkpis.path}" doc:name="Set bipReportPath" doc:id="sapi-kpis-run-path-001" />
+        <set-variable variableName="bipFormat" value="xml" doc:name="Set bipFormat" doc:id="sapi-kpis-run-format-001" />
+        <set-variable variableName="bipParams" value="#[[]]" doc:name="Sin parámetros" doc:id="sapi-kpis-run-params-001" />
+        <flow-ref name="call-bip-soap-subflow" doc:name="Call BI Publisher" doc:id="sapi-kpis-run-bip-001" />
+
+        <!-- Filas POR NOMBRE de columna (BIP omite del XML las columnas NULL) -->
+        <ee:transform doc:name="Parse KPIs" doc:id="sapi-kpis-run-parse-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/java
+import fromBase64 from dw::core::Binaries
+ns soap http://schemas.xmlsoap.org/soap/envelope/
+ns pub http://xmlns.oracle.com/oxp/service/PublicReportService
+var raw  = vars.bipResponse.soap#Envelope.soap#Body.pub#runReportResponse.pub#runReportReturn.pub#reportBytes as String default ""
+var xml  = if (raw != "") read(fromBase64(raw), "application/xml") else {}
+var root = xml[0]
+var rows = if (root is Object) ((root filterObject ((v, k) -> ((k as String) startsWith "G_") or ((k as String) == "ROW"))) pluck $) else []
+fun n(v) = do { var t = trim((v default "") as String) --- if (t matches /^\d+$/) t as Number else 0 }
+---
+rows filter (($ is Object) and !isEmpty(trim(($.MANAGER_ID default "") as String))) map (r) -> {
+    managerId    : trim(r.MANAGER_ID as String),
+    total        : n(r.TOTAL),
+    enVacaciones : n(r.EN_VACACIONES),
+    proximas7d   : n(r.PROXIMAS_7D)
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+        <remove-variable variableName="bipResponse" doc:name="Liberar sobre SOAP" doc:id="sapi-kpis-run-free-soap-001" />
+        <remove-variable variableName="bipMessage" doc:name="Liberar respuesta BIP" doc:id="sapi-kpis-run-free-msg-001" />
+        <set-variable variableName="kpisCount" value="#[sizeOf(payload)]" doc:name="Set conteo" doc:id="sapi-kpis-run-count-001" />
+
+        <choice doc:name="¿Hay filas?" doc:id="sapi-kpis-run-has-001">
+            <!-- Sin filas (BIP vacío o falla silenciosa): no se toca la foto anterior -->
+            <when expression="#[vars.kpisCount == 0]">
+                <logger level="WARN" doc:id="sapi-kpis-run-empty-001" message="[TEAM-KPIS] BIP devolvió 0 gerentes; se conserva la foto anterior" />
+                <set-variable variableName="kpisDeleted" value="#[0]" doc:name="Sin borrado" doc:id="sapi-kpis-run-nodel-001" />
+            </when>
+            <otherwise>
+                <foreach collection="#[payload]" batchSize="${teamKpis.batchSize}" doc:name="Por lote" doc:id="sapi-kpis-run-foreach-001">
+                    <db:bulk-insert doc:name="Upsert lote" doc:id="sapi-kpis-run-upsert-001" config-ref="PostgreSQL_Config">
+                        <db:bulk-input-parameters><![CDATA[#[output application/java --- payload map {
+    managerId    : $.managerId,
+    total        : $.total,
+    enVacaciones : $.enVacaciones,
+    proximas7d   : $.proximas7d,
+    asOf         : vars.kpisAsOf
+}]]]></db:bulk-input-parameters>
+                        <db:sql><![CDATA[INSERT INTO team_kpis_snapshot (manager_id, total, en_vacaciones, proximas_7d, as_of)
+VALUES (:managerId, :total, :enVacaciones, :proximas7d, CAST(CAST(:asOf AS varchar) AS timestamptz))
+ON CONFLICT (manager_id) DO UPDATE
+   SET total = EXCLUDED.total, en_vacaciones = EXCLUDED.en_vacaciones,
+       proximas_7d = EXCLUDED.proximas_7d, as_of = EXCLUDED.as_of]]></db:sql>
+                    </db:bulk-insert>
+                </foreach>
+                <db:delete doc:name="Borrar gerentes que ya no lo son" doc:id="sapi-kpis-run-delete-001" config-ref="PostgreSQL_Config" target="kpisDeleted">
+                    <db:sql><![CDATA[DELETE FROM team_kpis_snapshot WHERE as_of < CAST(CAST(:asOf AS varchar) AS timestamptz)]]></db:sql>
+                    <db:input-parameters><![CDATA[#[{ asOf: vars.kpisAsOf }]]]></db:input-parameters>
+                </db:delete>
+            </otherwise>
+        </choice>
+
+        <ee:transform doc:name="Resumen" doc:id="sapi-kpis-run-summary-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    asOf       : vars.kpisAsOf,
+    gerentes   : vars.kpisCount,
+    eliminados : vars.kpisDeleted default 0,
+    ms         : (now() - vars.kpisStart) as Number {unit: "milliseconds"}
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+        <logger level="INFO" doc:name="Logger Fin" doc:id="sapi-kpis-run-log-end-001"
+            message='#[output application/java --- "[TEAM-KPIS] FIN | gerentes=" ++ (vars.kpisCount as String) ++ " | eliminados=" ++ ((vars.kpisDeleted default 0) as String) ++ " | ms=" ++ ((now() - vars.kpisStart) as Number {unit: "milliseconds"}) as String]' />
+    </sub-flow>
+
+    <!-- ── GET /api/v1/team/kpis?managerId= : una fila por llave primaria ── -->
+    <flow name="get-team-kpis-flow" doc:id="sapi-kpis-get-001">
+        <set-variable variableName="kpisManagerId" value="#[trim((attributes.queryParams.managerId default '') as String)]" doc:name="Set managerId" doc:id="sapi-kpis-get-mgr-001" />
+        <choice doc:name="¿managerId válido?" doc:id="sapi-kpis-get-valid-001">
+            <when expression="#[!(vars.kpisManagerId matches /^\d{1,30}$/)]">
+                <raise-error type="APP:BAD_REQUEST" description="managerId es obligatorio y numérico." doc:name="Raise Bad Request" doc:id="sapi-kpis-get-400-001" />
+            </when>
+        </choice>
+        <db:select doc:name="Leer foto" doc:id="sapi-kpis-get-select-001" config-ref="PostgreSQL_Config">
+            <db:sql><![CDATA[SELECT total, en_vacaciones, proximas_7d,
+       to_char(as_of AT TIME ZONE 'America/Mexico_City', 'YYYY-MM-DD"T"HH24:MI:SS') AS as_of
+FROM team_kpis_snapshot WHERE manager_id = :managerId]]></db:sql>
+            <db:input-parameters><![CDATA[#[{ managerId: vars.kpisManagerId }]]]></db:input-parameters>
+        </db:select>
+        <!-- Sin fila (gerente nuevo o foto aún no cargada) no es error: 200 con null -->
+        <ee:transform doc:name="Response" doc:id="sapi-kpis-get-response-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var r = payload[0]
+---
+if (r == null) null else {
+    managerId    : vars.kpisManagerId,
+    total        : r.total,
+    activos      : r.total - r.en_vacaciones,
+    enVacaciones : r.en_vacaciones,
+    proximas7d   : r.proximas_7d,
+    asOf         : r.as_of
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+    </flow>
+
+</mule>

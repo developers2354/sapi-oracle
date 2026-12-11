@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        Resuelve la colección completa de días de una ausencia.
+
+        Entradas:
+          vars.detailAbsenceId  Identificador de la ausencia.
+          vars.embeddedDetails  Colección expandida incluida en la cabecera.
+
+        Salida:
+          vars.allDetailItems   Todos los días de la ausencia.
+
+        Oracle suele incluir hasta 25 hijos en la cabecera. El negocio limita una
+        ausencia a 50 días, por lo que una única lectura de respaldo con límite 60
+        cubre la colección completa. Si Oracle todavía reporta hasMore se falla para
+        evitar que details o PATCH procesen información parcial.
+    -->
+    <sub-flow name="resolve-complete-absence-entry-details">
+        <set-variable variableName="allDetailItems"
+            value="#[(vars.embeddedDetails.items default []) as Array]"
+            doc:name="Use Embedded Absence Details"
+            doc:id="sapi-shared-use-embedded-details-001"/>
+
+        <choice doc:name="Need Complete Absence Details?"
+                doc:id="sapi-shared-details-choice-001">
+            <when expression="#[(vars.embeddedDetails.hasMore default false) as Boolean]">
+                <try doc:name="GET Complete Absence Details"
+                     doc:id="sapi-shared-get-details-try-001">
+                    <http:request method="GET"
+                        doc:name="GET Complete Absence Details"
+                        doc:id="sapi-shared-get-absence-details-001"
+                        config-ref="HTTP_Request_Oracle"
+                        path="/hcmRestApi/resources/11.13.18.05/absences/{absenceId}/child/absenceEntryDetails">
+                        <http:headers><![CDATA[#[output application/java
+---
+{
+    "Rest-Framework-Version" : "4",
+    "Accept-Encoding"        : "identity"
+}]]]></http:headers>
+                        <http:uri-params><![CDATA[#[output application/java
+---
+{
+    "absenceId" : vars.detailAbsenceId as String
+}]]]></http:uri-params>
+                        <http:query-params><![CDATA[#[output application/java
+---
+{
+    "fields"   : "PersonAbsenceEntryDetailId,PersonAbsenceEntryId,AbsenceDate,AbsenceDatetime,AbsenceEndDatetime,Duration,StartTime,EndTime",
+    "orderBy"  : "AbsenceDate:asc,RowSequence:asc",
+    "limit"    : 60,
+    "offset"   : 0,
+    "onlyData" : "true"
+}]]]></http:query-params>
+                    </http:request>
+                    <error-handler>
+                        <on-error-propagate
+                            when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                            <set-variable variableName="oracleRawStream" value="#[error.errorMessage.payload]" doc:name="Save Oracle Detail Error Stream"/>
+                            <set-variable variableName="oracleHttpStatus" value="#[error.errorType.identifier]" doc:name="Save Oracle Detail HTTP Status"/>
+                            <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save Oracle Detail Error Description"/>
+                            <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#[error.description]"/>
+                        </on-error-propagate>
+                        <on-error-propagate type="HTTP:CONNECTIVITY">
+                            <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to Oracle: ' ++ error.description]"/>
+                        </on-error-propagate>
+                        <on-error-propagate type="HTTP:TIMEOUT">
+                            <raise-error type="APP:TIMEOUT_ERROR" description="#['Oracle request timed out: ' ++ error.description]"/>
+                        </on-error-propagate>
+                    </error-handler>
+                </try>
+
+                <set-variable variableName="detailPageResponse"
+                    value="#[(payload default {}) as Object]"
+                    doc:name="Save Complete Absence Details"
+                    doc:id="sapi-shared-save-details-page-001"/>
+                <set-variable variableName="allDetailItems"
+                    value="#[(vars.detailPageResponse.items default []) as Array]"
+                    doc:name="Use Complete Absence Details"
+                    doc:id="sapi-shared-use-complete-details-001"/>
+
+                <choice doc:name="Validate Complete Absence Details"
+                        doc:id="sapi-shared-complete-details-check-001">
+                    <when expression="#[(vars.detailPageResponse.hasMore default false) as Boolean]">
+                        <set-variable variableName="oracleRawStream" value="#[null]" doc:name="Clear Oracle Detail Error Stream"/>
+                        <set-variable variableName="oracleHttpStatus" value="INTERNAL_SERVER_ERROR" doc:name="Set Incomplete Detail Status"/>
+                        <set-variable variableName="oracleErrorDescription"
+                            value="Oracle HCM reported more than 60 absenceEntryDetails for one absence."
+                            doc:name="Set Incomplete Detail Description"/>
+                        <raise-error type="APP:ORACLE_ERROR_RESPONSE"
+                            description="Oracle HCM returned an incomplete absenceEntryDetails collection."/>
+                    </when>
+                </choice>
+            </when>
+        </choice>
+    </sub-flow>
+
+</mule>

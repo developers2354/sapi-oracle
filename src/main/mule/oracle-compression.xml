@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:compression="http://www.mulesoft.org/schema/mule/compression"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/compression http://www.mulesoft.org/schema/mule/compression/current/mule-compression.xsd">
+
+    <!--
+        Respuestas de Oracle HCM comprimidas (gzip).
+
+        Medido directo contra Oracle: GET /absences tarda 1.58 s sin comprimir (23 KB) y 0.34 s con
+        gzip (1.8 KB); /workers 0.71 → 0.47 s. Mule no descomprime solo, por eso las lecturas grandes
+        mandan "Accept-Encoding: gzip" y guardan el mensaje completo para descomprimirlo aquí:
+
+            <http:request ... target="oracleMsg" targetValue="#[message]">   (+ header Accept-Encoding: gzip)
+            <flow-ref name="oracle-gunzip-subflow"/>                           → vars.oracleBody (JSON)
+
+        Si Oracle responde sin comprimir (o el runtime ya lo descomprimió), se usa tal cual.
+        Los errores HTTP no pasan por aquí: los maneja el handler global (que ya descomprime gzip).
+    -->
+    <sub-flow name="oracle-gunzip-subflow" doc:id="sapi-oracle-gunzip-001">
+        <choice doc:name="¿Viene en gzip?" doc:id="sapi-oracle-gunzip-choice-001">
+            <when expression="#[lower((vars.oracleMsg.attributes.headers.'content-encoding' default '') as String) contains 'gzip']">
+                <compression:decompress doc:name="Descomprimir" doc:id="sapi-oracle-gunzip-dec-001"
+                    target="oracleBody" targetValue="#[output application/java --- read(payload, 'application/json')]">
+                    <compression:compressed><![CDATA[#[vars.oracleMsg.payload]]]></compression:compressed>
+                    <compression:decompressor>
+                        <compression:gzip-decompressor />
+                    </compression:decompressor>
+                </compression:decompress>
+            </when>
+            <otherwise>
+                <set-variable variableName="oracleBody" value="#[vars.oracleMsg.payload]" doc:name="Sin comprimir" doc:id="sapi-oracle-gunzip-plain-001" />
+            </otherwise>
+        </choice>
+        <remove-variable variableName="oracleMsg" doc:name="Liberar respuesta" doc:id="sapi-oracle-gunzip-free-001" />
+    </sub-flow>
+
+</mule>

@@ -1,0 +1,530 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:compression="http://www.mulesoft.org/schema/mule/compression" xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/compression http://www.mulesoft.org/schema/mule/compression/current/mule-compression.xsd">
+
+    <!--
+        SAPI Oracle - PATCH /vacations/action
+        ======================================
+        Patrón: Fire & Forget + Notificaciones en PostgreSQL.
+
+        Campos del body:
+          - absenceId        : ID de la ausencia en Oracle HCM
+          - personId         : PersonId del GERENTE (quien aprueba/rechaza, va a Oracle)
+          - employeePersonId : PersonId del EMPLEADO (quien recibe la notificación de éxito)
+          - action           : APPROVE | REJECT
+          - comments         : (opcional) comentario del gerente
+
+        NOTA: El UserName del gerente (para el token JWT específico) YA NO se recibe en el body.
+        Se obtiene consultando Oracle /publicWorkers con el personId del gerente (paso 5b).
+
+        Flujo principal (síncrono — responde 200 inmediatamente):
+          1. Guardar payload original
+          2. get-hcm-jwt (token del cache)
+          3. Generar jobId único
+          4. Registrar job en PostgreSQL (SAPI Vacaciones) con status=PROCESSING
+          5. Responder 200 al cliente
+
+        Flujo background (async — no bloquea la respuesta):
+          5b. Consultar /publicWorkers con personId del gerente → obtener Username
+          6a. Si /publicWorkers devolvió Username → get-hcm-jwt con ese user
+          6b. PASO 1: PATCH /absences/{absenceId}?onlyData=true con { "comments": "..." }
+              → Si falla, se loguea WARN y continúa
+          6c. PASO 2: POST Oracle performAction (APPROVE | REJECT)
+              → Si Oracle responde "already complete" → tratar como SUCCESS
+              → Si es otro error → FAILED + notificar al GERENTE
+          7. SUCCESS → actualizar job + notificar al EMPLEADO
+    -->
+    <flow name="patch-vacation-action-flow" doc:id="sapi-pva-flow-001">
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-pva-log-start-001"
+            message='#["Executing | " ++ flow.name ++ " - Approve/Reject Vacation Request (Fire and Forget)"]' />
+
+        <!-- 1. Guardar payload original -->
+        <ee:transform doc:name="Save Action Payload" doc:id="sapi-pva-save-payload-001">
+            <ee:variables>
+                <ee:set-variable variableName="actionPayload"><![CDATA[%dw 2.0
+output application/java
+---
+payload]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <set-variable variableName="startDate" value="#[(now() as DateTime)]" doc:name="Set startDate" doc:id="sapi-pva-start-001" />
+
+        <!-- 2. Token genérico del cache -->
+        <flow-ref doc:name="HCM Token (genérico)" doc:id="sapi-pva-token-001" name="get-hcm-jwt" />
+
+        <!-- 3. Generar jobId único -->
+        <set-variable variableName="jobId"
+            value='#[%dw 2.0
+output application/java
+---
+"vac_action_" ++ (vars.actionPayload.absenceId default "0") as String ++ "_" ++ (now() as Number {unit: "milliseconds"}) as String]'
+            doc:name="Generate jobId" doc:id="sapi-pva-jobid-001" />
+
+        <!-- 4. Registrar job en PostgreSQL vía SAPI Vacaciones -->
+        <try doc:name="Try Register Job in PostgreSQL" doc:id="sapi-pva-try-register-001">
+            <http:request method="POST"
+                doc:name="POST Vacation Job (SAPI Vacaciones)"
+                doc:id="sapi-pva-post-job-001"
+                config-ref="HTTP_Request_SAPI_Vacaciones"
+                path="/vacation-jobs">
+                <http:body><![CDATA[#[%dw 2.0
+output application/json
+---
+{
+    jobId            : vars.jobId,
+    absenceId        : vars.actionPayload.absenceId        default "",
+    personId         : vars.actionPayload.personId         default "",
+    employeePersonId : vars.actionPayload.employeePersonId default null,
+    action           : upper(vars.actionPayload.action     default ""),
+    autorizo         : vars.actionPayload.autorizo         default null
+}]]]></http:body>
+                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-continue type="HTTP:CONNECTIVITY, HTTP:TIMEOUT, APP:CONNECTIVITY_ERROR">
+                    <logger level="WARN" doc:name="Warn Job Register Failed"
+                        message='#["WARN | " ++ flow.name ++ " | No se pudo registrar job en PostgreSQL | jobId=" ++ vars.jobId ++ " | error=" ++ error.description]' />
+                </on-error-continue>
+            </error-handler>
+        </try>
+
+        <!-- 5. Construir request para Oracle -->
+        <set-variable variableName="oracleActionRequest" doc:name="Build Oracle Action Request"
+            value='#[%dw 2.0
+output application/java
+var absenceId = (vars.actionPayload.absenceId default null) as String
+var action = upper((vars.actionPayload.action default "") as String)
+---
+write({
+    "identificationKey": (vars.actionPayload.identificationKey as String) default absenceId,
+    "action": action
+}, "application/json")]'/>
+
+        <logger level="INFO" doc:name="Oracle Action Request Detail"
+            message='#["ORACLE ACTION REQUEST | " ++ flow.name ++ " | jobId=" ++ vars.jobId ++ " | gerente=" ++ (vars.actionPayload.personId default "?") ++ " | empleado=" ++ (vars.actionPayload.employeePersonId default "?") ++ " | payload=" ++ vars.oracleActionRequest]' />
+
+
+        <!-- 6. Lanzar proceso async en background (no bloquea la respuesta 200).
+             maxConcurrency: tope de aprobaciones en curso por réplica (autoaprobación + UI); el resto espera turno. -->
+        <async doc:name="Async Oracle performAction" doc:id="sapi-pva-async-001" maxConcurrency="16">
+
+            <!-- 6a. (EN BACKGROUND) Obtener Username del GERENTE desde Oracle /publicWorkers -->
+            <try doc:name="Try Get Public Worker (Username del gerente)" doc:id="sapi-pva-try-emps-001">
+                <http:request doc:name="Request Public Worker"
+                    doc:id="sapi-pva-emps-001"
+                    config-ref="HTTP_Request_Oracle"
+                    path="/hcmRestApi/resources/11.13.18.05/publicWorkers"
+                    target="empsResponse">
+                    <http:headers><![CDATA[#[output application/java
+---
+{
+    "Rest-Framework-version" : "4"
+}]]]></http:headers>
+                    <http:query-params><![CDATA[#[output application/java
+---
+{
+    "q"        : "PersonId=" ++ (vars.actionPayload.personId default ""),
+    "fields"   : "PersonId,DisplayName,Username,WorkEmail",
+    "onlyData" : "true"
+}]]]></http:query-params>
+                </http:request>
+                <error-handler>
+                    <on-error-continue type="ANY" doc:name="Default empty emps on error" doc:id="sapi-pva-emps-err-001">
+                        <logger level="WARN" doc:name="Warn Public Worker Failed"
+                            message='#["WARN | " ++ flow.name ++ " | No se pudo obtener Username desde /publicWorkers | personId=" ++ (vars.actionPayload.personId default "?") ++ " | error=" ++ (error.description default "")]' />
+                        <set-variable variableName="empsResponse" value="#[{ items: [] }]" doc:name="Default empty emps" />
+                    </on-error-continue>
+                </error-handler>
+            </try>
+
+            <set-variable variableName="managerUserName"
+                value='#[vars.empsResponse.items[0].Username default null]'
+                doc:name="Set managerUserName from /publicWorkers" doc:id="sapi-pva-set-manager-user-001" />
+
+            <logger level="INFO" doc:name="Log Manager UserName"
+                message='#[output application/java --- "ASYNC EMPS | " ++ flow.name ++ " | personId=" ++ (vars.actionPayload.personId default "?") ++ " | UserName obtenido=" ++ (vars.managerUserName default "null")]' />
+
+            <!-- 6a.2 (EN BACKGROUND) Token específico del gerente + delay de propagación si es MISS -->
+            <choice doc:name="Has managerUserName?" doc:id="sapi-pva-choice-user-001">
+                <when expression="#[vars.managerUserName != null and vars.managerUserName != '']">
+                    <set-variable variableName="tokenUser"
+                        value="#[vars.managerUserName]"
+                        doc:name="Set tokenUser from /publicWorkers" doc:id="sapi-pva-set-user-pre-001" />
+                    <set-variable variableName="jwtWasNewlyGenerated" value="#[false]"
+                        doc:name="Reset jwtWasNewlyGenerated" doc:id="sapi-pva-reset-newly-001" />
+                    <flow-ref doc:name="HCM Token (usuario específico)" doc:id="sapi-pva-token-user-pre-001" name="get-hcm-jwt" />
+                    <logger level="INFO" doc:name="Log Token User"
+                        message='#[output application/java --- "ASYNC | " ++ flow.name ++ " | Token de usuario listo en cache: " ++ vars.tokenUser]' />
+
+                    <!--
+                        Oracle tarda ~5s en reconocer un token recién generado (Cache MISS) antes de
+                        performAction. Este delay ahora ocurre EN BACKGROUND (no bloquea la respuesta 200).
+                    -->
+                    <choice doc:name="Token newly generated? (Oracle propagation delay)" doc:id="sapi-pva-choice-delay-001">
+                        <when expression="#[vars.jwtWasNewlyGenerated == true]">
+                            <logger level="INFO" doc:name="Log Oracle Propagation Delay"
+                                message='#[output application/java --- "ASYNC | " ++ flow.name ++ " | Token recién generado → esperando 5s para propagación en Oracle | user=" ++ vars.tokenUser]' />
+                            <ee:transform doc:name="Wait 5s Oracle Propagation" doc:id="sapi-pva-delay-001">
+                                <ee:variables>
+                                    <ee:set-variable variableName="delayDummy"><![CDATA[%dw 2.0
+output application/java
+import sleep from java!java::lang::Thread
+---
+(sleep(5000) as Any default 'done') as String default 'done']]></ee:set-variable>
+                                </ee:variables>
+                            </ee:transform>
+                            <logger level="INFO" doc:name="Log Delay Done"
+                                message='#[output application/java --- "ASYNC | " ++ flow.name ++ " | Delay completado → continuando"]' />
+                        </when>
+                        <otherwise>
+                            <logger level="INFO" doc:name="Log No Delay Needed"
+                                message='#[output application/java --- "ASYNC | " ++ flow.name ++ " | Token en cache (HIT) → sin delay necesario"]' />
+                        </otherwise>
+                    </choice>
+                </when>
+                <otherwise>
+                    <logger level="INFO" doc:name="Log Token Generico"
+                        message='#[output application/java --- "ASYNC | " ++ flow.name ++ " | Usando token genérico (sin Username en /publicWorkers)"]' />
+                </otherwise>
+            </choice>
+
+            <!-- 6b. PASO 1: PATCH comments en Oracle HCM -->
+            <try doc:name="Try PATCH Comments Oracle" doc:id="sapi-pva-try-patch-comments-001">
+                <http:request method="PATCH"
+                    doc:name="PATCH Comments Oracle HCM"
+                    doc:id="sapi-pva-patch-comments-001"
+                    config-ref="HTTP_Request_Oracle"
+                    path="#['/hcmRestApi/resources/11.13.18.05/absences/' ++ (vars.actionPayload.absenceId default '0') as String ++ '?onlyData=true']"
+                    target="patchCommentsResponse">
+                    <http:body><![CDATA[#[%dw 2.0
+output application/json
+var action = upper(vars.actionPayload.action default "")
+var isApprove = action == "APPROVE"
+var managerComments = vars.actionPayload.comments default
+    (if (isApprove) "Vacaciones aprobadas por el gerente." else "Vacaciones rechazadas por el gerente.")
+---
+{
+    "comments": managerComments
+}]]]></http:body>
+                    <http:headers><![CDATA[#[output application/java
+---
+{
+    "Rest-Framework-version" : "4",
+    "Content-Type"           : "application/json",
+    "Accept-Encoding"        : "identity"
+}]]]></http:headers>
+                </http:request>
+                <logger level="INFO" doc:name="Log PATCH Comments OK"
+                    message='#["ASYNC | " ++ flow.name ++ " | PASO 1 OK: PATCH comments guardado en Oracle | absenceId=" ++ (vars.actionPayload.absenceId default "?")]' />
+                <error-handler>
+                    <on-error-continue type="ANY">
+                        <logger level="WARN" doc:name="Warn PATCH Comments Failed"
+                            message='#[%dw 2.0
+import try from dw::Runtime
+output application/java
+---
+"ASYNC WARN | " ++ flow.name ++ " | PASO 1 WARN: No se pudo guardar comments en Oracle (se continúa con performAction) | absenceId=" ++ (vars.actionPayload.absenceId default "?") ++ " | error=" ++ error.description ++ " | body=" ++ (try(() -> write(error.errorMessage.payload, "application/json", { indent: false })).result default "")]' />
+                    </on-error-continue>
+                </error-handler>
+            </try>
+
+            <!-- 6c. PASO 2: Llamar a Oracle performAction.
+                 RETRY SOLO TRANSITORIOS: until-successful reintenta 3 veces (3s) cuando el error es
+                 TIMEOUT / CONNECTIVITY / INTERNAL_SERVER_ERROR. Los errores HTTP no-transitorios (400/401/403)
+                 NO se reintentan: se capturan en el try interno (sin propagar) y se clasifican después
+                 (already complete → SUCCESS idempotente, o error real → FAILED). -->
+            <set-variable variableName="performActionOutcome" value="#[null]"
+                doc:name="Reset performAction outcome" doc:id="sapi-pva-reset-outcome-001" />
+            <set-variable variableName="actionUpper" value='#[upper((vars.actionPayload.action default "") as String)]'
+                doc:name="Set actionUpper" doc:id="sapi-pva-actionupper-001" />
+            <try doc:name="Try Oracle performAction + Verify" doc:id="sapi-pva-try-oracle-001">
+                <until-successful maxRetries="8" millisBetweenRetries="6000" doc:name="performAction + verify (8x/6s)" doc:id="sapi-pva-retry-001">
+                    <!-- PASO 2a: performAction. Transitorios (TIMEOUT/CONN/500) propagan → reintenta.
+                         4xx no-transitorio (incl. 'ya se completó') se captura SIN propagar → se sigue a verificar. -->
+                    <try doc:name="performAction inner" doc:id="sapi-pva-try-inner-001">
+                        <http:request method="POST"
+                            doc:name="Perform Action Oracle"
+                            doc:id="sapi-pva-oracle-action-001"
+                            config-ref="HTTP_Request_Oracle"
+                            responseTimeout="120000"
+                            path="/hcmRestApi/resources/11.13.18.05/businessProcessNotifications/action/performAction"
+                            target="oracleResponse">
+                            <http:body><![CDATA[#[vars.oracleActionRequest]]]></http:body>
+                            <http:headers><![CDATA[#[output application/java
+---
+{
+    "Rest-Framework-version" : "4",
+    "Content-Type"           : "application/vnd.oracle.adf.action+json",
+    "Accept-Encoding"        : "identity"
+}]]]></http:headers>
+                        </http:request>
+                        <error-handler>
+                            <on-error-continue when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT' and error.errorType.identifier != 'INTERNAL_SERVER_ERROR']"
+                                doc:name="Capturar HTTP no-transitorio" doc:id="sapi-pva-capture-http-001">
+                                <set-variable variableName="oracleHttpStatusId" value="#[error.errorType.identifier]" doc:name="Save HTTP status id" doc:id="sapi-pva-save-statusid-001" />
+                                <set-variable variableName="oracleRawErrorStream" value="#[error.errorMessage.payload]" doc:name="Save Oracle Error Stream" doc:id="sapi-pva-save-stream-001" />
+                                <logger level="WARN" doc:name="Log performAction 4xx (verificar)"
+                                    message='#[output application/java --- "ASYNC | " ++ flow.name ++ " | jobId=" ++ vars.jobId ++ " | performAction 4xx (" ++ (vars.oracleHttpStatusId default "?") ++ ") — se verificará el estatus real de la ausencia"]' />
+                            </on-error-continue>
+                            <!-- TIMEOUT / CONNECTIVITY / INTERNAL_SERVER_ERROR: NO se capturan → propagan → until-successful reintenta -->
+                        </error-handler>
+                    </try>
+
+                    <!-- PASO 2b: verificar estatus real de la ausencia en Oracle -->
+                    <http:request method="GET"
+                        doc:name="Verify Absence Status"
+                        doc:id="sapi-pva-verify-001"
+                        config-ref="HTTP_Request_Oracle"
+                        path="#['/hcmRestApi/resources/11.13.18.05/absences/' ++ ((vars.actionPayload.absenceId default '0') as String) ++ '?fields=absenceDispStatus,startDate,endDate,duration,comments']"
+                        target="absenceCheck">
+                        <http:headers><![CDATA[#[output application/java
+---
+{
+    "Rest-Framework-version" : "4",
+    "Accept-Encoding"        : "identity"
+}]]]></http:headers>
+                    </http:request>
+
+                    <!-- PASO 2c: ¿el estatus ya refleja la acción? -->
+                    <choice doc:name="Reflejado en Oracle?" doc:id="sapi-pva-choice-reflejado-001">
+                        <when expression="#[%dw 2.0
+output application/java
+var st = upper((vars.absenceCheck.absenceDispStatus default '') as String)
+var expected = if ((vars.actionUpper default '') == 'REJECT') ['DENIED'] else ['APPROVED','SCHEDULED','COMPLETED','INPROGRESS']
+---
+expected contains st]">
+                            <set-variable variableName="performActionOutcome" value="SUCCESS"
+                                doc:name="Mark SUCCESS (reflejado)" doc:id="sapi-pva-mark-success-001" />
+                            <logger level="INFO" doc:name="Log Reflejado"
+                                message='#[output application/java --- "ASYNC | " ++ flow.name ++ " | jobId=" ++ vars.jobId ++ " | estatus reflejado en Oracle=" ++ (vars.absenceCheck.absenceDispStatus default "?") ++ " → SUCCESS"]' />
+                        </when>
+                        <otherwise>
+                            <logger level="WARN" doc:name="Log No Reflejado"
+                                message='#[output application/java --- "ASYNC | " ++ flow.name ++ " | jobId=" ++ vars.jobId ++ " | aún no reflejado (estatus=" ++ (vars.absenceCheck.absenceDispStatus default "?") ++ ") → reintentando performAction"]' />
+                            <raise-error type="APP:NOT_REFLECTED" description="#['La accion aun no se refleja en Oracle (estatus=' ++ ((vars.absenceCheck.absenceDispStatus default '?') as String) ++ ')']" doc:name="Raise NOT_REFLECTED" doc:id="sapi-pva-raise-notreflected-001" />
+                        </otherwise>
+                    </choice>
+                </until-successful>
+
+                <choice doc:name="performAction Outcome" doc:id="sapi-pva-choice-outcome-001">
+                  <when expression="#[vars.performActionOutcome == 'SUCCESS']">
+                <!-- Oracle respondió OK → actualizar PostgreSQL a SUCCESS + notificar EMPLEADO -->
+                <try doc:name="Try Update Job SUCCESS" doc:id="sapi-pva-try-success-001">
+                    <http:request method="PATCH"
+                        doc:name="PATCH Job SUCCESS (SAPI Vacaciones)"
+                        doc:id="sapi-pva-patch-success-001"
+                        config-ref="HTTP_Request_SAPI_Vacaciones"
+                        path="#['/vacation-jobs/' ++ vars.jobId]">
+                        <http:body><![CDATA[#[%dw 2.0
+output application/json
+---
+{
+    status      : "SUCCESS",
+    message     : "Acción ejecutada correctamente en Oracle HCM.",
+    errorDetail : null
+}]]]></http:body>
+                        <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+                    </http:request>
+                    <error-handler>
+                        <on-error-continue type="ANY">
+                            <logger level="WARN" doc:name="Warn Update SUCCESS Failed"
+                                message='#["WARN | " ++ flow.name ++ " | No se pudo actualizar job a SUCCESS | jobId=" ++ vars.jobId]' />
+                        </on-error-continue>
+                    </error-handler>
+                </try>
+
+                <!-- Notificar al EMPLEADO (employeePersonId) que su vacación fue procesada -->
+                <try doc:name="Try Notify Employee SUCCESS" doc:id="sapi-pva-try-notif-success-001">
+                    <http:request method="POST"
+                        doc:name="POST Notificacion Empleado (SAPI Vacaciones)"
+                        doc:id="sapi-pva-notif-success-001"
+                        config-ref="HTTP_Request_SAPI_Vacaciones"
+                        path="/notifications">
+                        <http:body><![CDATA[#[%dw 2.0
+output application/json
+var action = upper(vars.actionPayload.action default "")
+var isApprove = action == "APPROVE"
+var targetPersonId = vars.actionPayload.employeePersonId default vars.actionPayload.personId default ""
+---
+{
+    personId  : targetPersonId,
+    tipo      : if (isApprove) "VACACION_APROBADA" else "VACACION_RECHAZADA",
+    titulo    : if (isApprove) "Vacaciones aprobadas" else "Vacación rechazada",
+    mensaje   : if (isApprove)
+                    "Tu solicitud de vacaciones han sido aprobadas. ¡Disfruta tu descanso!"
+                else
+                    "Tu solicitud de vacaciones han sido rechazadas. Contacta a tu gerente para más información.",
+    absenceId : vars.actionPayload.absenceId default null,
+    jobId     : vars.jobId
+}]]]></http:body>
+                        <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+                    </http:request>
+                            <error-handler>
+                                <on-error-continue type="ANY">
+                                    <logger level="WARN" doc:name="Warn Notify Employee Failed"
+                                        message='#["WARN | " ++ flow.name ++ " | No se pudo insertar notificación para empleado | employeePersonId=" ++ (vars.actionPayload.employeePersonId default "?") ++ " | jobId=" ++ vars.jobId]' />
+                                    <remove-variable variableName="httpStatus" doc:name="Remove httpStatus" doc:id="sapi-pva-remove-httpstatus-001"/>
+                                </on-error-continue>
+                            </error-handler>
+                </try>
+
+                <!-- Tercer canal: correo al colaborador. Si publicWorkers/SMTP falla, no afecta job, BD ni push. -->
+                <set-variable variableName="emailRecipientPersonId"
+                    value="#[vars.actionPayload.employeePersonId default vars.actionPayload.personId default '']"
+                    doc:name="Set Employee Email Recipient" doc:id="sapi-pva-email-recipient-001" />
+                <set-variable variableName="emailEventType"
+                    value="#[if ((vars.actionUpper default '') == 'APPROVE') 'VACATION_APPROVED' else 'VACATION_REJECTED']"
+                    doc:name="Set Action Email Event" doc:id="sapi-pva-email-event-001" />
+                <set-variable variableName="emailAbsenceId" value="#[vars.actionPayload.absenceId]"
+                    doc:name="Set Action Email Absence" doc:id="sapi-pva-email-absence-001" />
+                <set-variable variableName="emailEventId"
+                    value="#[(vars.emailEventType as String) ++ '-' ++ ((vars.actionPayload.absenceId default '') as String)]"
+                    doc:name="Set Action Email Event ID" doc:id="sapi-pva-email-event-id-001" />
+                <ee:transform doc:name="Build Action Email Vacation" doc:id="sapi-pva-email-vacation-001">
+                    <ee:variables>
+                        <ee:set-variable variableName="emailVacation"><![CDATA[%dw 2.0
+output application/java
+---
+{
+    employeeName: "",
+    startDate: vars.absenceCheck.startDate default "",
+    endDate: vars.absenceCheck.endDate default vars.absenceCheck.startDate default "",
+    totalDays: vars.absenceCheck.duration default 0,
+    comments: vars.actionPayload.comments default vars.absenceCheck.comments default null,
+    previousStatus: vars.absenceCheck.absenceDispStatus default null
+}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+                <flow-ref name="dispatch-vacation-email-notification" doc:name="Dispatch Action Email" doc:id="sapi-pva-dispatch-email-001" />
+
+                <logger level="INFO" doc:name="Log Oracle SUCCESS"
+                    message='#[output application/java --- "ASYNC SUCCESS | " ++ flow.name ++ " | jobId=" ++ vars.jobId ++ " | Oracle performAction completado | empleado notificado: " ++ (vars.actionPayload.employeePersonId default "?")]' />
+                  </when>
+                </choice>
+
+                <error-handler>
+                    <!-- A este handler llegan: APP:NOT_REFLECTED (Oracle no aplicó tras los reintentos),
+                         RETRY_EXHAUSTED y transitorios persistentes (timeout/conn/500). type=ANY los cubre todos.
+                         En todos los casos → FAILED honesto + notificar al gerente que reintente. -->
+                    <on-error-continue type="ANY">
+                        <!-- Si hubo body de Oracle (4xx real capturado en el loop) → descomprimir + motivo español.
+                             Si no (NOT_REFLECTED), motivo = "no se reflejó". -->
+                        <try doc:name="Try Decompress Oracle Error" doc:id="sapi-pva-onfail-decomp-001">
+                            <set-payload value="#[vars.oracleRawErrorStream]" doc:name="Set Gzip Payload" doc:id="sapi-pva-onfail-gzip-001"/>
+                            <compression:decompress doc:name="Decompress GZip" doc:id="sapi-pva-onfail-decompress-001" target="oracleErrorBody" targetValue='#[output application/java --- payload as String]'>
+                                <compression:decompressor>
+                                    <compression:gzip-decompressor/>
+                                </compression:decompressor>
+                            </compression:decompress>
+                            <error-handler>
+                                <on-error-continue type="ANY">
+                                    <set-variable variableName="oracleErrorBody" value="#[output application/java --- '']" doc:name="Empty error body"/>
+                                </on-error-continue>
+                            </error-handler>
+                        </try>
+                        <set-variable variableName="motivoError"
+                            value='#[%dw 2.0
+import friendlyOracleError from dw::OracleErrors
+output application/java
+---
+if ((vars.oracleErrorBody default "") != "") friendlyOracleError(vars.oracleErrorBody)
+else "La acción no se reflejó en Oracle tras varios intentos. Por favor intenta de nuevo."]'
+                            doc:name="Motivo error (español)" doc:id="sapi-pva-motivo-001"/>
+                        <logger level="ERROR" doc:name="Log Action Not Confirmed"
+                            message='#[output application/java --- "ASYNC FAILED | " ++ flow.name ++ " | jobId=" ++ vars.jobId ++ " | motivo=" ++ (vars.motivoError default "") ++ " | errorType=" ++ ((error.errorType.namespace default "?") ++ ":" ++ (error.errorType.identifier default "?"))]' />
+                        <try doc:name="Try Update Job FAILED" doc:id="sapi-pva-try-failed-timeout-001">
+                            <http:request method="PATCH"
+                                doc:name="PATCH Job FAILED"
+                                doc:id="sapi-pva-patch-failed-timeout-001"
+                                config-ref="HTTP_Request_SAPI_Vacaciones"
+                                path="#['/vacation-jobs/' ++ vars.jobId]">
+                                <http:body><![CDATA[#[%dw 2.0
+output application/json
+---
+{
+    status      : "FAILED",
+    message     : (vars.motivoError default "No se pudo confirmar la acción en Oracle HCM. Por favor intenta de nuevo.") as String,
+    errorDetail : ((vars.oracleErrorBody default error.description) default "La accion no se reflejo en Oracle tras los reintentos.") as String
+}]]]></http:body>
+                                <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+                            </http:request>
+                            <error-handler>
+                                <on-error-continue type="ANY">
+                                    <logger level="WARN" message='#["WARN | No se pudo actualizar job a FAILED (timeout) | jobId=" ++ vars.jobId]' />
+                                </on-error-continue>
+                            </error-handler>
+                        </try>
+                        <!-- Autoaprobación (origen AUTO, scheduler-autoapproval.xml): no se avisa al jefe;
+                             queda el job FAILED y el log, y la siguiente corrida lo reintenta. -->
+                        <choice doc:name="¿Avisar al gerente?" doc:id="sapi-pva-notify-choice-001">
+                            <when expression="#[upper((vars.actionPayload.origen default '') as String) != 'AUTO']">
+                            <try doc:name="Try Notify Manager Timeout" doc:id="sapi-pva-try-notif-timeout-001">
+                                <http:request method="POST"
+                                    doc:name="POST Notificacion Gerente Timeout"
+                                    doc:id="sapi-pva-notif-timeout-001"
+                                    config-ref="HTTP_Request_SAPI_Vacaciones"
+                                    path="/notifications">
+                                    <http:body><![CDATA[#[%dw 2.0
+    output application/json
+    var action = upper(vars.actionPayload.action default "")
+    ---
+    {
+        personId  : vars.actionPayload.personId default "",
+        tipo      : "ACCION_FALLIDA",
+        titulo    : "Error al procesar vacación",
+        mensaje   : (vars.motivoError default ("No se pudo " ++ (if (action == "APPROVE") "aprobar" else "rechazar") ++ " la solicitud en Oracle HCM. Por favor intenta de nuevo.")) as String,
+        absenceId : vars.actionPayload.absenceId default null,
+        jobId     : vars.jobId
+    }]]]></http:body>
+                                    <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+                                </http:request>
+                                <error-handler>
+                                    <on-error-continue type="ANY">
+                                        <logger level="WARN" message='#["WARN | No se pudo insertar notificación de error para gerente | personId=" ++ (vars.actionPayload.personId default "?") ++ " | jobId=" ++ vars.jobId]' />
+                                        <remove-variable variableName="httpStatus" doc:name="Remove httpStatus" doc:id="sapi-pva-remove-httpstatus-002"/>
+                                    </on-error-continue>
+                                </error-handler>
+                            </try>
+                            </when>
+                            <otherwise>
+                                <logger level="WARN" doc:name="Log Auto Failure" doc:id="sapi-pva-auto-fail-log-001"
+                                    message='#[output application/java --- "[AUTOAPPROVAL] FALLÓ | absenceId=" ++ ((vars.actionPayload.absenceId default "") as String) ++ " | jobId=" ++ vars.jobId ++ " | motivo=" ++ (vars.motivoError default "")]' />
+                            </otherwise>
+                        </choice>
+                    </on-error-continue>
+                </error-handler>
+            </try>
+        </async>
+
+        <!-- 7. Responder 200 inmediatamente (el async ya está corriendo en background) -->
+        <ee:transform doc:name="Format 200 Response" doc:id="sapi-pva-transform-200-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    data: {
+        response: {
+            status  : "ACCEPTED",
+            message : "Solicitud enviada. El empleado recibirá una notificación con el resultado.",
+            jobId   : vars.jobId
+        }
+    },
+    meta: {
+        status        : "SUCCESS",
+        time_elapsed  : (((now() as DateTime) - vars.startDate) as Number {unit: "milliseconds"}) as String ++ "ms",
+        id_transaction: "vacaciones_v1_" ++ (correlationId as String default "")
+    }
+}]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Log 200 Sent"
+            message='#["200 OK | " ++ flow.name ++ " | jobId=" ++ vars.jobId ++ " | Oracle procesando en background | gerente=" ++ (vars.actionPayload.personId default "?") ++ " | empleado=" ++ (vars.actionPayload.employeePersonId default "?")]' />
+    </flow>
+</mule>

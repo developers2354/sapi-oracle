@@ -1,0 +1,178 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        SAPI Oracle - GET /vacations/details?absenceId=X&personId=Y&limit=60&offset=0
+        Devuelve la cabecera y los días individuales de la ausencia consultando Oracle HCM:
+          GET /absences?q=personAbsenceEntryId=X
+              &fields=...;absenceEntryDetails:...
+
+        En Rest-Framework-Version 4, absenceEntryDetails es una colección anidada.
+        Normalmente Oracle devuelve todos los días en la misma llamada. Si la colección
+        indica hasMore=true, el subflujo compartido hace una sola lectura adicional de
+        hasta 60 días desde el endpoint hijo.
+        limit y offset se aplican al arreglo days ya ordenado; son opcionales y sus
+        valores predeterminados son 60 y 0.
+    -->
+    <flow name="get-vacation-details-flow">
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="ac520f59-bf3b-40bc-a4eb-f1a8a5eb3f2a"
+            message='#["Executing | " ++ flow.name ++ " | personId=" ++ (vars.personId default "") ++ " | absenceId=" ++ (vars.absenceId default "") ++ " | limit=" ++ ((vars.limit default 60) as String) ++ " | offset=" ++ ((vars.offset default 0) as String)]' />
+
+        <flow-ref doc:name="HCM Token" doc:id="59d36719-a14c-4b99-b3dc-cf706ce3ba43" name="get-hcm-jwt" />
+
+        <!-- Llamada a Oracle: cabecera de la ausencia + días individuales por absenceId -->
+        <logger level="INFO" doc:name="LOG Consumo Ausencias (request)" doc:id="sapi-vdet-absreq-log-001"
+            message='#[output application/java --- "ABSENCES API REQUEST | " ++ flow.name ++ " | GET /hcmRestApi/resources/11.13.18.05/absences | q=personAbsenceEntryId=" ++ (vars.absenceId default "0") ++ " | fields=comments,startDate,endDate,duration,formattedDuration,absenceDispStatus,lastUpdateDate;absenceEntryDetails:PersonAbsenceEntryDetailId,PersonAbsenceEntryId,AbsenceDate,AbsenceDatetime,AbsenceEndDatetime,Duration,StartTime,EndTime | onlyData=true"]' />
+        <try doc:name="Try GET Absence Header" doc:id="sapi-try-vdet-header-001">
+            <http:request doc:name="GET Absence Header from Oracle"
+                doc:id="sapi-oracle-vdet-header-001"
+                config-ref="HTTP_Request_Oracle"
+                path="/hcmRestApi/resources/11.13.18.05/absences"
+                target="oracleMsg" targetValue="#[message]">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Accept-Encoding" : "gzip",
+    "Rest-Framework-version" : "4"
+}]]]></http:headers>
+                <http:query-params><![CDATA[#[output application/java
+---
+{
+    "q"        : "personAbsenceEntryId=" ++ (vars.absenceId default "0"),
+    "fields"   : "comments,startDate,endDate,duration,formattedDuration,absenceDispStatus,lastUpdateDate;absenceEntryDetails:PersonAbsenceEntryDetailId,PersonAbsenceEntryId,AbsenceDate,AbsenceDatetime,AbsenceEndDatetime,Duration,StartTime,EndTime",
+    "onlyData" : "true"
+}]]]></http:query-params>
+            </http:request>
+            <flow-ref name="oracle-gunzip-subflow" doc:name="Descomprimir gzip" doc:id="sapi-vdet-gz-001" />
+            <set-payload value="#[vars.oracleBody]" doc:name="Respuesta Oracle" doc:id="sapi-vdet-gz-002" />
+            <error-handler>
+                <!-- NÚCLEO: si Oracle rechaza la cabecera (p.ej. 400 por IDs malformados), se PROPAGA el
+                     error real (no se enmascara como []). IDs numéricos inexistentes → Oracle 200 vacío,
+                     que NO entra aquí y sigue su curso normal. El handler global descomprime + surface. -->
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']" doc:name="Propagate Oracle error" doc:id="sapi-vdet-header-err-001">
+                    <set-variable variableName="oracleRawStream" value="#[error.errorMessage.payload]" doc:name="Save Oracle Error Stream"/>
+                    <set-variable variableName="oracleHttpStatus" value="#[error.errorType.identifier]" doc:name="Save Oracle HTTP Status"/>
+                    <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save Oracle Error Description"/>
+                    <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#[error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:CONNECTIVITY" doc:name="Connectivity">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to Oracle: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT" doc:name="Timeout">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Oracle request timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <logger level="INFO" doc:name="LOG Consumo Ausencias (response)" doc:id="sapi-vdet-absresp-log-001"
+            message='#[%dw 2.0
+output application/java
+---
+"ABSENCES API RESPONSE | " ++ flow.name ++ " | absenceId=" ++ (vars.absenceId default "0") ++ " | items=" ++ (sizeOf((payload.items default [])) as String) ++ " | body=" ++ write((payload default {}), "application/json")]' />
+
+        <!-- Conservar la cabecera porque las llamadas de respaldo al hijo cambian el payload. -->
+        <set-variable variableName="absenceHeaderResponse" value="#[payload]"
+            doc:name="Save Absence Header" doc:id="sapi-vdet-save-header-001" />
+        <set-variable variableName="embeddedDetails" value="#[(payload.items[0].absenceEntryDetails default { items: [], count: 0, hasMore: false })]"
+            doc:name="Save Embedded Details" doc:id="sapi-vdet-save-embedded-details-001" />
+        <set-variable variableName="detailAbsenceId" value="#[(vars.absenceId default '0') as String]"
+            doc:name="Set Detail Absence Id" doc:id="sapi-vdet-set-detail-absence-id-001" />
+        <flow-ref name="resolve-complete-absence-entry-details"
+            doc:name="Resolve Complete Absence Details" doc:id="sapi-vdet-resolve-details-001" />
+
+        <ee:transform doc:name="Format Response" doc:id="sapi-transform-vdet-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+import * from dw::core::Strings
+output application/json
+
+// ── Días de la semana en español (ISO: 1=Lunes … 7=Domingo) ─────────────────
+var diasSemana = ["","Lunes","Martes","Miércoles","Jueves","Viernes","Sábado","Domingo"]
+
+// ── Formatea "2026-05-11" → "Lunes, 11-05-2026" ─────────────────────────────
+fun formatFechaLarga(d: String) = do {
+    var dt  = d as Date {format: "yyyy-MM-dd"}
+    var dow = diasSemana[dt.dayOfWeek]
+    var dd  = leftPad(dt.day   as String, 2, "0")
+    var mm  = leftPad(dt.month as String, 2, "0")
+    var yy  = dt.year as String
+    ---
+    dow ++ ", " ++ dd ++ "-" ++ mm ++ "-" ++ yy
+}
+
+// ── Cabecera de la ausencia ──────────────────────────────────────────────────
+var headerItems = (vars.absenceHeaderResponse.items default []) as Array
+var h = if (!isEmpty(headerItems)) headerItems[0] else null
+
+// ── Clasificación idéntica a la utilizada al registrar/actualizar días ──────────
+fun getDayType(day) = do {
+    var duration = (day.Duration default 0) as Number
+    var start    = (day.StartTime default "") as String
+    var end      = (day.EndTime default "") as String
+    ---
+    if (duration >= 1) "Completo"
+    else if ((start startsWith "13:00") and (end startsWith "18:00")) "Vespertino"
+    else if ((start startsWith "08:00") and (end startsWith "13:00")) "Matutino"
+    else if (start startsWith "13:00") "Vespertino"
+    else "Matutino"
+}
+
+// Orden determinístico: fecha, hora de inicio e identificador de detalle.
+var sortedDetailItems = (vars.allDetailItems default []) orderBy ((day) ->
+    (day.AbsenceDate default "") ++ "|" ++
+    (day.StartTime default "") ++ "|" ++
+    leftPad((day.PersonAbsenceEntryDetailId default 0) as String, 20, "0")
+)
+
+// Paginación solicitada por el cliente, aplicada después del ordenamiento.
+var clientLimit = (vars.limit default 60) as Number
+var clientOffset = (vars.offset default 0) as Number
+var pagedDetailItems = sortedDetailItems filter ((day, index) ->
+    index >= clientOffset and index < (clientOffset + clientLimit)
+)
+
+var days = pagedDetailItems map (day) -> {
+    "PersonAbsenceEntryDetailId" : day.PersonAbsenceEntryDetailId default null,
+    "PersonAbsenceEntryId"       : day.PersonAbsenceEntryId default null,
+    "AbsenceDate"                : day.AbsenceDate default null,
+    "AbsenceDatetime"            : day.AbsenceDatetime default null,
+    "AbsenceEndDatetime"         : day.AbsenceEndDatetime default null,
+    "Duration"                   : day.Duration default null,
+    "StartTime"                  : day.StartTime default null,
+    "EndTime"                    : day.EndTime default null,
+    "type"                       : getDayType(day)
+}
+
+---
+if (h == null) []
+else [{
+    "des_comentario" : h.comments default "",
+    "fec_fin"        : if ((h.endDate default "") != "") formatFechaLarga(h.endDate) else "",
+    "fec_ini"        : if ((h.startDate default "") != "") formatFechaLarga(h.startDate) else "",
+    "num_dias"       : h.formattedDuration default (h.duration as String default ""),
+    "idu_estatus"    : h.absenceDispStatus default "",
+    "des_estatus"    : h.absenceDispStatus default "",
+    "color"          : "",
+    "colorletra"     : "",
+    "color_gerente"  : "#000000",
+    "fec_estatus"    : if ((h.lastUpdateDate default "") != "")
+                           formatFechaLarga(((h.lastUpdateDate default "") splitBy "T")[0])
+                       else "",
+    "days"           : days
+}]]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="DEBUG" doc:name="Logger Response" doc:id="19e70a2e-c88d-4bd6-816f-b6b224d3fb88"
+            message='#[output application/java --- "Response -> " ++ write(payload, "application/json")]' />
+
+    </flow>
+</mule>

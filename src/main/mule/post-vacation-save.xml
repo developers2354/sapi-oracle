@@ -1,0 +1,363 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:compression="http://www.mulesoft.org/schema/mule/compression" xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/compression http://www.mulesoft.org/schema/mule/compression/current/mule-compression.xsd">
+
+    <!--
+        POST /vacations (crear) — SÍNCRONO (sin jobs).
+        Llama a Oracle /absences y ESPERA la respuesta: devuelve el resultado real (éxito) o el
+        error real de Oracle (canónico) al cliente. La notificación de ÉXITO se manda en async
+        (fire-and-forget); en error NO se notifica (el error va en la respuesta).
+        personId OBLIGATORIO (ya viene en el body; se usa para la notificación).
+    -->
+    <flow name="post-vacation-save-flow">
+        <logger level="INFO" message='#["Executing | " ++ flow.name ++ " - Register Vacation Request (Fire and Forget)"]' />
+
+        <!-- 1. Guardar input original -->
+        <set-variable variableName="inputData" value="#[payload]" doc:name="Save Input Data" doc:id="sapi-save-input-001"/>
+
+        <!-- 2. Validar personId obligatorio (→ 400 si falta; entra por error-handler global, no lo pisa el reset) -->
+        <choice doc:name="personId obligatorio?" doc:id="sapi-save-choice-pid-001">
+            <when expression="#[isEmpty((vars.inputData.personId default '') as String)]">
+                <logger level="WARN" doc:name="Log 400 personId"
+                    message='#[output application/java --- "400 BAD_REQUEST | " ++ flow.name ++ " | falta personId en el body de creación"]'/>
+                <raise-error type="APP:BAD_REQUEST" description="El campo 'personId' es obligatorio." doc:name="Raise 400 personId" doc:id="sapi-save-raise-400-001"/>
+            </when>
+        </choice>
+
+        <!-- 3. Construir el body de Oracle (variable, no payload) -->
+        <ee:transform doc:name="Map Absence Request" doc:id="e3d3ec61-8e71-46b9-89e4-97e02a318127">
+            <ee:variables>
+                <ee:set-variable variableName="oracleAbsenceBody"><![CDATA[%dw 2.0
+output application/json
+var inputDates = vars.inputData.dates default []
+var totalDuration = sum(inputDates.duration default [0])
+---
+{
+    "absenceEntryBasicFlag": false,
+    "absenceAttachments": [],
+    "absenceEntitlements": [],
+    "absenceEntryDetails": inputDates map (item, index) -> {
+        "AssignmentId": vars.inputData.assignmentId as String,
+        "AbsenceDate": item.date,
+        "StartTime": if (item.tipo == "v") "13:00" else "08:00",
+        "EndTime": if (item.duration == 1) "18:00"
+                   else if (item.tipo == "v") "18:00"
+                   else "13:00",
+        "Duration": item.duration as String,
+        "AbsenceEndDatetime": if (item.duration == 1)
+                                (item.date ++ "T18:00")
+                              else if (item.tipo == "v")
+                                (item.date ++ "T18:00")
+                              else
+                                (item.date ++ "T13:00")
+    },
+    "absenceRecordingDFF": [],
+    "absenceRecordingsDDF": [],
+    "absenceStatusCd": "SUBMITTED",
+    "absenceTypeId": vars.inputData.absenceTypeId,
+    "assignmentId": vars.inputData.assignmentId as String,
+    (if (vars.inputData.comments != null) "comments": vars.inputData.comments else {}),
+    "duration": totalDuration as String,
+    "legalEntityId": vars.inputData.legalEntityId as String,
+    "personId": vars.inputData.personId as String,
+    "startDate": inputDates[0].date default null,
+    "unitOfMeasure": "D",
+    "ignoreWarningFlag": true
+}]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Body"
+            message='#[output application/java --- "ORACLE ABSENCE BODY -> " ++ write((vars.oracleAbsenceBody default {}), "application/json")]' />
+
+        <set-variable variableName="startDate" value="#[(now() as DateTime)]" doc:name="Set startDate" doc:id="sapi-save-start-001"/>
+
+        <!-- 4. Token de integración (cache hit). El POST usa basic auth del config. -->
+        <flow-ref doc:name="HCM Token" doc:id="e90fcad2-b7bb-479a-8b68-c70a18526042" name="get-hcm-jwt" />
+
+        <!-- 5. POST /absences a Oracle — SÍNCRONO: esperamos la respuesta real. Sin jobs.
+                 Auth básica del config (NO JWT). El personId del body identifica al empleado.
+                 En error → se propaga (APP:ORACLE_ERROR_RESPONSE) y el handler global lo devuelve canónico. -->
+            <try doc:name="Try POST Absence" doc:id="2fd24a90-d3d6-46e4-866f-6a6dcbb8a694">
+                <http:request method="POST" doc:name="POST Absence" config-ref="HTTP_Request_Oracle" path="/hcmRestApi/resources/11.13.18.05/absences" outputMimeType="application/octet-stream" target="oracleResult" targetValue="#[output application/java --- { body: payload, headers: attributes.headers default {} }]" responseTimeout="120000">
+                    <http:body><![CDATA[#[vars.oracleAbsenceBody]]]></http:body>
+                    <http:headers><![CDATA[#[output application/java
+---
+{
+    "Rest-Framework-version" : "4",
+    "Accept-Encoding" : "gzip"
+}]]]></http:headers>
+                </http:request>
+                <error-handler>
+                    <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                        <set-variable variableName="oracleHttpStatus" value="#[error.errorType.identifier]" doc:name="Save Oracle HTTP Status" doc:id="sv-oracle-status-001"/>
+                        <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save Oracle Error Description" doc:id="sv-oracle-desc-001"/>
+                        <!-- Capturar el body de error CRUDO como Binary (Oracle SIEMPRE lo gzip-comprime,
+                             aún con Accept-Encoding: identity). NO convertir a String antes de descomprimir:
+                             eso corrompe el gzip y rompe el decompress. -->
+                        <set-variable variableName="oracleErrBin" value="#[error.errorMessage.payload]" doc:name="Capture Error Binary" doc:id="sv-oracle-bin-001"/>
+                        <try doc:name="Try Decompress Oracle Error" doc:id="try-oracle-decomp-001">
+                            <set-payload value="#[vars.oracleErrBin]" doc:name="Set Raw Error Binary" doc:id="sp-oracle-gzip-001"/>
+                            <compression:decompress doc:name="Decompress GZip" doc:id="oracle-decomp-001" target="oracleErrorPayload" targetValue='#[output application/java --- payload as String]'>
+                                <compression:decompressor>
+                                    <compression:gzip-decompressor/>
+                                </compression:decompressor>
+                            </compression:decompress>
+                            <error-handler>
+                                <on-error-continue type="ANY" doc:name="On Decompress Error" doc:id="oec-oracle-001">
+                                    <!-- No venía gzip → leer el binario crudo como String plano -->
+                                    <set-variable variableName="oracleErrorPayload" value="#[%dw 2.0
+import try from dw::Runtime
+output application/java
+---
+(try(() -> vars.oracleErrBin as String).result) default '{}']" doc:name="Fallback plain body" doc:id="dep-oracle-001"/>
+                                </on-error-continue>
+                            </error-handler>
+                        </try>
+                        <set-variable variableName="oracleRawStream" value="#[vars.oracleErrorPayload]" doc:name="Alias Raw Stream" doc:id="sv-oracle-stream-001"/>
+                        <logger level="ERROR" doc:name="Oracle Error Detail" message='#[%dw 2.0
+import friendlyOracleError from dw::OracleErrors
+output application/java
+---
+"ORACLE ERROR | " ++ flow.name
+ ++ " | status=" ++ (vars.oracleHttpStatus default "UNKNOWN")
+ ++ " | motivo=" ++ friendlyOracleError(vars.oracleErrorPayload default "")
+ ++ " | body=" ++ ((vars.oracleErrorPayload default "{}") as String)]' />
+                        <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#[vars.oracleErrorDescription]"/>
+                    </on-error-propagate>
+                    <on-error-propagate type="HTTP:CONNECTIVITY">
+                        <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to Oracle: ' ++ error.description]"/>
+                    </on-error-propagate>
+                    <on-error-propagate type="HTTP:TIMEOUT">
+                        <raise-error type="APP:TIMEOUT_ERROR" description="#['Oracle request timed out: ' ++ error.description]"/>
+                    </on-error-propagate>
+                </error-handler>
+            </try>
+
+            <flow-ref name="resolve-oracle-absence-success-response"
+                doc:name="Resolve Oracle Absence Success Response"
+                doc:id="sapi-save-resolve-oracle-success-001"/>
+
+            <!-- Notificación de nueva solicitud: PostgreSQL + push + correo, sin bloquear la respuesta. -->
+            <async doc:name="Async Notify SUCCESS" doc:id="sapi-save-notif-async-001">
+                <!-- Nombre canónico del colaborador. Si Oracle no lo entrega, se conserva el recibido. -->
+                <set-variable variableName="emailRecipientPersonId" value="#[vars.inputData.personId]" doc:name="Set Employee Contact ID" doc:id="sapi-save-employee-contact-id-001" />
+                <flow-ref name="resolve-public-worker-email-contact" doc:name="Resolve Employee Name" doc:id="sapi-save-resolve-employee-name-001" />
+                <set-variable variableName="notificationEmployeeName"
+                    value='#[%dw 2.0
+output application/java
+var oracleName = trim((vars.emailContact.DisplayName default "") as String)
+var requestName = trim((vars.inputData.employeeName default "") as String)
+---
+if (not isEmpty(oracleName)) oracleName else requestName]'
+                    doc:name="Set Employee Name" doc:id="sapi-save-employee-name-001" />
+
+                <!-- El jefe a notificar se resuelve siempre en Oracle por la asignación del colaborador. -->
+                <set-variable variableName="managerEmployeePersonId" value="#[vars.inputData.personId]" doc:name="Set Manager Employee" doc:id="sapi-save-manager-employee-001" />
+                <set-variable variableName="managerEmployeeAssignmentId" value="#[vars.inputData.assignmentId]" doc:name="Set Manager Assignment" doc:id="sapi-save-manager-assignment-001" />
+                <flow-ref name="resolve-line-manager-id" doc:name="Resolve Line Manager" doc:id="sapi-save-resolve-manager-001" />
+                <set-variable variableName="notificationManagerId" value="#[vars.resolvedManagerId]" doc:name="Use Resolved Manager" doc:id="sapi-save-use-manager-001" />
+                <!-- RF27: con el solicitante se detecta si es suplente activo de su jefe (escala a N+2) -->
+                <set-variable variableName="notificationRequesterPersonId" value="#[(vars.inputData.personId default '') as String]" doc:name="Set Requester" doc:id="sapi-save-requester-rf27-001" />
+                <flow-ref name="resolve-manager-notification-recipients" doc:name="Resolve Substitutes or Manager" doc:id="sapi-save-resolve-recipients-001" />
+
+                <ee:transform doc:name="Build Requested Email Vacation" doc:id="sapi-save-email-vacation-001">
+                    <ee:variables>
+                        <ee:set-variable variableName="emailVacation"><![CDATA[%dw 2.0
+output application/java
+var dates = (vars.inputData.dates default []) orderBy ((item) -> item.date default "")
+---
+{
+    employeeName: vars.notificationEmployeeName,
+    startDate: dates[0].date default "",
+    endDate: dates[-1].date default "",
+    totalDays: sum((dates map ((item) -> (item.duration default 0) as Number)) default [0]),
+    comments: vars.inputData.comments default null,
+    previousStatus: "AWAITING"
+}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+
+                <foreach collection="#[vars.notificationRecipientIds default []]" doc:name="Notify Substitutes or Manager" doc:id="sapi-save-notify-recipients-001">
+                    <set-variable variableName="currentNotificationRecipientId" value="#[payload as String]" doc:name="Set Current Recipient" doc:id="sapi-save-current-recipient-001" />
+                    <try doc:name="Try Notify Recipient" doc:id="sapi-save-try-notif-manager-001">
+                        <http:request method="POST" doc:name="POST Notificacion Nueva Solicitud" doc:id="sapi-save-notif-manager-001"
+                            config-ref="HTTP_Request_SAPI_Vacaciones" path="/notifications" target="requestedNotificationResponse">
+                            <http:body><![CDATA[#[%dw 2.0
+output application/json
+---
+{
+    personId  : vars.currentNotificationRecipientId,
+    tipo      : "VACACION_PENDIENTE_AUTORIZAR",
+    titulo    : "Nueva solicitud de vacaciones",
+    mensaje   : (if (not isEmpty((vars.notificationEmployeeName default '') as String)) vars.notificationEmployeeName else "Un colaborador") ++ " ha solicitado vacaciones y está pendiente de tu autorización.",
+    absenceId : vars.newAbsenceId default null
+}]]]></http:body>
+                            <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+                        </http:request>
+                        <error-handler>
+                            <on-error-continue type="ANY">
+                                <logger level="WARN" message='#["WARN | No se pudo insertar notificación de nueva solicitud | personId=" ++ (vars.currentNotificationRecipientId default "?")]'/>
+                                <remove-variable variableName="httpStatus" doc:name="Remove httpStatus" doc:id="sapi-save-remove-httpstatus-001"/>
+                            </on-error-continue>
+                        </error-handler>
+                    </try>
+
+                    <set-variable variableName="emailRecipientPersonId" value="#[vars.currentNotificationRecipientId]" doc:name="Set Email Recipient" doc:id="sapi-save-email-recipient-001" />
+                    <set-variable variableName="emailEventType" value="VACATION_REQUESTED" doc:name="Set Email Event" doc:id="sapi-save-email-event-001" />
+                    <set-variable variableName="emailAbsenceId" value="#[vars.newAbsenceId]" doc:name="Set Email Absence" doc:id="sapi-save-email-absence-001" />
+                    <set-variable variableName="emailEventId" value="#['VACATION_REQUESTED-' ++ ((vars.newAbsenceId default '') as String) ++ '-' ++ vars.currentNotificationRecipientId]" doc:name="Set Email Event ID" doc:id="sapi-save-email-event-id-001" />
+                    <flow-ref name="dispatch-vacation-email-notification" doc:name="Dispatch Requested Email" doc:id="sapi-save-dispatch-email-001" />
+                </foreach>
+            </async>
+
+        <!-- Respuesta SÍNCRONA con el resultado real de Oracle -->
+        <ee:transform doc:name="Format Success Response" doc:id="af79246a-d6e3-4304-9c36-3ff25d71b582">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    data: {
+        status   : if (vars.newAbsenceId != null) "SUCCESS" else "PARTIAL_SUCCESS",
+        message  : if (vars.newAbsenceId != null)
+                     "Solicitud de vacaciones registrada correctamente."
+                   else
+                     "Oracle registró la solicitud, pero no devolvió el identificador de la ausencia.",
+        absenceId: vars.newAbsenceId default null
+    },
+    meta: {
+        status        : "SUCCESS",
+        time_elapsed  : (((now() as DateTime) - vars.startDate) as Number {unit: "milliseconds"}) as String ++ "ms",
+        id_transaction: "vacaciones_v1_" ++ (correlationId as String default "")
+    }
+}]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+        <logger level="INFO" doc:name="Log 200 OK"
+            message='#[output application/java --- "200 OK | " ++ flow.name ++ " | ausencia creada | absenceId=" ++ (vars.newAbsenceId default "?") ++ " | personId=" ++ (vars.inputData.personId default "?")]' />
+    </flow>
+
+    <!-- Normaliza la respuesta exitosa de Oracle para poder probar Object, texto, gzip y Location de forma aislada. -->
+    <sub-flow name="resolve-oracle-absence-success-response">
+        <!-- Registrar solamente metadatos seguros de la respuesta. Nunca imprimir body ni headers completos. -->
+        <logger level="INFO" doc:name="Log Oracle Success Metadata"
+            doc:id="sapi-save-log-oracle-success-metadata-001" message='#[%dw 2.0
+output application/java
+var responseHeaders = vars.oracleResult.headers default {}
+var contentType = responseHeaders."content-type" default responseHeaders."Content-Type" default "UNKNOWN"
+var contentEncoding = responseHeaders."content-encoding" default responseHeaders."Content-Encoding" default "NONE"
+var responseBody = vars.oracleResult.body default null
+var responseFormat =
+    if (responseBody is Binary) "BINARY"
+    else if (responseBody is Object) "OBJECT"
+    else if (responseBody is String) "STRING"
+    else "OTHER"
+---
+"ORACLE ABSENCE RESPONSE | " ++ flow.name
+ ++ " | contentType=" ++ (contentType as String)
+ ++ " | contentEncoding=" ++ (contentEncoding as String)
+ ++ " | bodyFormat=" ++ responseFormat]' />
+
+        <!-- Leer el nuevo absenceId del response de éxito. Oracle puede entregar Object,
+             JSON plano o Binary gzip; se soportan los tres formatos. -->
+        <set-variable variableName="oracleSuccessPayload" value="#[{}]"
+            doc:name="Default Oracle Success Payload" doc:id="sapi-save-default-success-001"/>
+
+        <set-variable variableName="oracleSuccessIsGzip" doc:name="Detect Oracle Success GZip"
+            doc:id="sapi-save-detect-success-gzip-001" value='#[%dw 2.0
+output application/java
+var responseHeaders = vars.oracleResult.headers default {}
+var contentEncoding = lower((responseHeaders."content-encoding" default responseHeaders."Content-Encoding" default "") as String)
+---
+contentEncoding contains "gzip"]'/>
+
+        <!-- Solo intentar JSON plano cuando Oracle no declaró gzip. -->
+        <set-variable variableName="oracleSuccessPayload" doc:name="Parse Plain Oracle Success"
+            doc:id="sapi-save-parse-plain-success-001" value='#[%dw 2.0
+import try from dw::Runtime
+output application/java
+var responseBody = vars.oracleResult.body default null
+var parsed =
+    if (vars.oracleSuccessIsGzip) {}
+    else if (responseBody is Object) responseBody
+    else if (responseBody == null) {}
+    else (try(() -> read(responseBody as String, "application/json")).result) default {}
+---
+if (parsed is Object) parsed else {}]'/>
+
+        <!-- Descomprimir cuando Content-Encoding indique gzip. Si Oracle omite el header,
+             el JSON plano queda vacío y Binary activa este mismo respaldo. -->
+        <choice doc:name="Oracle Success Is GZip?" doc:id="sapi-save-choice-success-gzip-001">
+            <when expression="#[isEmpty(vars.oracleSuccessPayload) and (vars.oracleResult.body default null) is Binary]">
+                <try doc:name="Try Decompress Oracle Success" doc:id="sapi-save-try-success-gzip-001">
+                    <set-payload value="#[vars.oracleResult.body]" doc:name="Set Oracle Success Binary"
+                        doc:id="sapi-save-set-success-bin-001"/>
+                    <compression:decompress doc:name="Decompress Oracle Success GZip"
+                        doc:id="sapi-save-decompress-success-001" target="oracleSuccessText"
+                        targetValue='#[output application/java --- payload as String]'>
+                        <compression:decompressor>
+                            <compression:gzip-decompressor/>
+                        </compression:decompressor>
+                    </compression:decompress>
+                    <set-variable variableName="oracleSuccessPayload" doc:name="Parse Decompressed Oracle Success"
+                        doc:id="sapi-save-parse-gzip-success-001" value='#[%dw 2.0
+import try from dw::Runtime
+output application/java
+var parsed = (try(() -> read(vars.oracleSuccessText, "application/json")).result) default {}
+---
+if (parsed is Object) parsed else {}]'/>
+                    <error-handler>
+                        <on-error-continue type="ANY" doc:name="Ignore Success Decompression Error"
+                            doc:id="sapi-save-ignore-success-gzip-001">
+                            <logger level="WARN" doc:name="Warn Success Decompression"
+                                message="#['WARN | ' ++ flow.name ++ ' | no se pudo interpretar la respuesta exitosa de Oracle como gzip | error=' ++ (error.description default '')]"/>
+                        </on-error-continue>
+                    </error-handler>
+                </try>
+            </when>
+        </choice>
+
+        <!-- El body es la fuente principal. Location es fallback si Oracle no devuelve body. -->
+        <set-variable variableName="newAbsenceId" doc:name="Extract New Absence ID"
+            doc:id="sapi-save-extract-absenceid-001" value='#[%dw 2.0
+output application/java
+var bodyId = vars.oracleSuccessPayload.personAbsenceEntryId
+    default vars.oracleSuccessPayload.PersonAbsenceEntryId
+    default null
+var responseHeaders = vars.oracleResult.headers default {}
+var location = responseHeaders.location default responseHeaders.Location default ""
+var locationLastSegment = if (location != "") (location splitBy "/")[-1] default "" else ""
+var locationId = if (locationLastSegment != "") (locationLastSegment splitBy "?")[0] default null else null
+var resolvedId = bodyId default locationId
+---
+if (resolvedId == null or trim(resolvedId as String) == "") null else resolvedId as String]'/>
+
+        <set-variable variableName="newAbsenceIdSource" doc:name="Identify Absence ID Source"
+            doc:id="sapi-save-identify-absenceid-source-001" value='#[%dw 2.0
+output application/java
+var bodyId = vars.oracleSuccessPayload.personAbsenceEntryId
+    default vars.oracleSuccessPayload.PersonAbsenceEntryId
+    default null
+---
+if (bodyId != null and trim(bodyId as String) != "") "BODY"
+else if (vars.newAbsenceId != null) "LOCATION"
+else "NONE"]'/>
+
+        <logger level="INFO" doc:name="Log Absence ID Resolution"
+            doc:id="sapi-save-log-absenceid-resolution-001"
+            message="#['ORACLE ABSENCE ID | ' ++ flow.name ++ ' | source=' ++ vars.newAbsenceIdSource ++ ' | absenceId=' ++ (vars.newAbsenceId default 'NOT_RETURNED')]"/>
+
+        <choice doc:name="Absence ID Extracted?" doc:id="sapi-save-choice-id-extracted-001">
+            <when expression="#[vars.newAbsenceId == null]">
+                <logger level="WARN" doc:name="Warn Missing Absence ID"
+                    doc:id="sapi-save-warn-missing-id-001"
+                    message="#['WARN | ' ++ flow.name ++ ' | Oracle creó la ausencia pero no devolvió personAbsenceEntryId ni Location | personId=' ++ (vars.inputData.personId default '?')]"/>
+            </when>
+        </choice>
+    </sub-flow>
+</mule>

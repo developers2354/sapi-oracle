@@ -1,0 +1,118 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<mule
+	xmlns:os="http://www.mulesoft.org/schema/mule/os"
+	xmlns:db="http://www.mulesoft.org/schema/mule/db"
+	xmlns:module-logger="http://www.mulesoft.org/schema/mule/module-logger"
+	xmlns:api-gateway="http://www.mulesoft.org/schema/mule/api-gateway"
+	xmlns:secure-properties="http://www.mulesoft.org/schema/mule/secure-properties"
+	xmlns:tls="http://www.mulesoft.org/schema/mule/tls"
+	xmlns:http="http://www.mulesoft.org/schema/mule/http"
+	xmlns="http://www.mulesoft.org/schema/mule/core"
+	xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/tls http://www.mulesoft.org/schema/mule/tls/current/mule-tls.xsd
+http://www.mulesoft.org/schema/mule/secure-properties http://www.mulesoft.org/schema/mule/secure-properties/current/mule-secure-properties.xsd
+http://www.mulesoft.org/schema/mule/api-gateway http://www.mulesoft.org/schema/mule/api-gateway/current/mule-api-gateway.xsd
+http://www.mulesoft.org/schema/mule/module-logger http://www.mulesoft.org/schema/mule/module-logger/current/mule-module-logger.xsd
+http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd
+http://www.mulesoft.org/schema/mule/os http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd">
+
+
+	<!-- Properties are loaded in the order of precedence: -->
+	<!-- 1) Secure environment properties -->
+	<!-- 2) Regular environment properties -->
+	<!-- 3) Common regular properties -->
+
+	<!-- Secure properties -->
+	<secure-properties:config
+		name="secure-env-properties"
+		doc:name="Secured Environment Configuration properties"
+		doc:id="eb4341f7-d050-4478-b9fe-cdd82a403f19"
+		file="config/secured/${mule.env}-properties.yaml" key="${mule.key}"
+		doc:description="Environment specific secure properties">
+		<secure-properties:encrypt
+			algorithm="AES" mode="CBC" />
+	</secure-properties:config>
+	
+	<!-- Non-secure properties -->
+	<configuration-properties
+		doc:name="Environment Configuration properties"
+		doc:description="Environment specific regular properties"
+		doc:id="47ad52ae-6d14-4b13-96d2-b4d49d8b0009"
+		file="config/${mule.env}-properties.yaml" />
+
+	<!-- Common Regular properties -->
+	<configuration-properties
+		doc:name="Common Configuration properties"
+		doc:description="Common - Environment independent regular properties"
+		doc:id="a353c24b-f3a0-45ad-bc6c-d72ac14ce9b9"
+		file="config/common.yaml" />
+
+	<http:listener-config
+		name="api-httpListenerConfig" doc:name="HTTP Listener config"
+		doc:id="b0e47a24-188e-4a99-a0c3-ff854a52438a">
+		<http:listener-connection host="0.0.0.0"
+			port="${http.private.port}"
+			readTimeout="${http.listener.readTimeout}"/>
+	</http:listener-config>
+	<global-property doc:name="Global Property"
+		doc:id="b0e9ac36-3587-4acc-b440-fa2c154f2c5e" name="mule.key"
+		value="1234567890123456" />
+	<global-property doc:name="Global Property"
+		doc:id="ec5e77ea-6d8f-4e7e-b66d-8f4f427cf5e0" name="mule.env"
+		value="local" />
+	<!-- Object Store en memoria para cachear tokens JWT por usuario (TTL 7h = 420 min) -->
+	<!-- Key pattern: "hcm-jwt-{username}" — un token por usuario -->
+	<os:object-store
+		name="JWT_InMemory_Store"
+		doc:name="JWT In-Memory Token Store"
+		doc:id="os-jwt-inmemory-001"
+		maxEntries="5000"
+		entryTtl="${cache.jwt.ttl.minutes}"
+		entryTtlUnit="MINUTES"
+		persistent="false" />
+
+
+	<!-- API Autodiscovery: liga esta app a su instancia de API Manager (apiId) y aplica
+	     las políticas del gateway sobre el flujo principal. El apiId NO se hardcodea: se inyecta
+	     como variable de entrada (propiedad de deploy / variable de entorno 'api.id').
+	     Deploy:  mvn deploy -Pdeploy-<env> -Dapi.id=<ID_DE_LA_INSTANCIA>
+	     Local:   -M-Dapi.id=<ID> -M-Danypoint.platform.gatekeeper=disabled  (no conecta a API Manager). 
+	<api-gateway:autodiscovery apiId="${api.id}" doc:name="API Autodiscovery" doc:id="sapi-oracle-autodiscovery-001" flowRef="sapi-oracle-main" />
+	-->
+	<!-- responseTimeout 30s para LECTURAS (fail-fast). Las ESCRITURAS síncronas (POST /absences,
+	     batch update/cancel) disparan el motor de ausencias (~5-20s c/u) y llevan
+	     responseTimeout="120000" propio en su http:request. -->
+	<http:request-config name="HTTP_Request_Oracle" doc:name="HTTP Request configuration" doc:id="7fcce5bf-86d7-4ca7-b057-a4922bf17588" responseTimeout="30000">
+		<http:request-connection protocol="HTTPS" host="${secure::oracle.base}">
+		</http:request-connection>
+		<http:default-headers >
+			<http:default-header key="Authorization" value="#[vars.token]" />
+			<!-- Oracle HCM devuelve los mensajes de error en español cuando recibe Accept-Language: es -->
+			<http:default-header key="Accept-Language" value="es" />
+		</http:default-headers>
+	</http:request-config>
+	<!-- Conexión al SAPI Vacaciones (PostgreSQL) para registrar jobs y notificaciones -->
+	<http:request-config name="HTTP_Request_SAPI_Vacaciones" doc:name="HTTP Request SAPI Vacaciones" doc:id="sapi-oracle-sapi-vac-req-001" responseTimeout="30000" basePath="${secure::sapi.vacaciones.path}">
+		<http:request-connection protocol="${http.downstream.protocol}" host="${secure::sapi.vacaciones.host}" port="${secure::sapi.vacaciones.port}" />
+	</http:request-config>
+	<!-- Conexión a PostgreSQL para tabla usuarios_suplentes -->
+	<db:config name="PostgreSQL_Config" doc:name="PostgreSQL Config" doc:id="db-config-suplentes-001">
+		<db:generic-connection
+			driverClassName="org.postgresql.Driver"
+			url="jdbc:postgresql://${secure::db.host}:5432/${secure::db.name}?connectTimeout=10&amp;socketTimeout=60"
+			user="${secure::db.user}"
+			password="${secure::db.password}" >
+			<!-- Tope por réplica: conexiones totales = réplicas × maxPoolSize (cuidar el límite de Supabase) -->
+			<db:pooling-profile
+				maxPoolSize="10"
+				minPoolSize="1"
+				acquireIncrement="1"
+				maxWait="5"
+				maxWaitUnit="SECONDS"
+				maxIdleTime="300" />
+		</db:generic-connection>
+	</db:config>
+</mule>

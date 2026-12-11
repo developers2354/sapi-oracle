@@ -1,0 +1,491 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:compression="http://www.mulesoft.org/schema/mule/compression"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+        http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+        http://www.mulesoft.org/schema/mule/compression http://www.mulesoft.org/schema/mule/compression/current/mule-compression.xsd">
+
+    <!--
+        PATCH Vacation Update Flow — SÍNCRONO (sin jobs), UNA sola llamada batch
+        ══════════════════════════════════════════════════════════════════════
+        Estrategia: Sincronización de absenceEntryDetails en Oracle HCM vía
+        el API batch de ADF (application/vnd.oracle.adf.batch+json).
+
+        El frontend envía el NUEVO rango deseado completo en `dates`.
+        Este flujo:
+          1. Obtiene cabecera y días actuales en una sola lectura de Oracle.
+             Solo se modifican solicitudes pendientes (AWAITING); solo las modifica su dueño (bapi).
+             Si el hijo indica hasMore hace una sola lectura adicional de hasta 60 días.
+          2. Calcula diferencias: días a eliminar, agregar y actualizar
+             (los días sin cambio real se OMITEN — cada escritura a Oracle
+             cuesta ~5-10s de motor de ausencias)
+          3. Arma UN solo batch: comments modificados + creates + deletes + updates
+             (creates ANTES de deletes: Oracle rechaza quedar con 0 días) y lo
+             ejecuta en UNA llamada POST /hcmRestApi/resources/11.13.18.05/.
+             Si no existen cambios, omite completamente el POST. El batch es
+             atómico: si una part falla, Oracle revierte todo.
+          4. Espera la respuesta de Oracle: en error propaga el detalle real
+             (canónico vía handler global); en éxito notifica async y responde
+             el resultado real.
+
+        Input esperado:
+          {
+            "absenceId": "300004872793366",
+            "dates": [
+              { "date": "2026-09-22", "duration": 1, "tipo": "c", "turno": "Completo" },
+              { "date": "2026-09-23", "duration": 0.5, "tipo": "m", "turno": "Matutino" }
+            ]
+          }
+
+        Reglas de negocio de duración/turno:
+          tipo="c" (completo)  → Duration=1,   StartTime=08:00, EndTime=18:00
+          tipo="m" (matutino)  → Duration=0.5, StartTime=08:00, EndTime=13:00
+          tipo="v" (vespertino)→ Duration=0.5, StartTime=13:00, EndTime=18:00
+        ══════════════════════════════════════════════════════════════════════
+    -->
+    <flow name="patch-vacation-update-flow">
+
+        <logger level="INFO" doc:name="Log Start"
+            doc:id="sapi-patch-log-start-001"
+            message='#[output application/java --- "Executing | " ++ flow.name ++ " - Update Vacation Request"]'/>
+
+        <logger level="DEBUG" doc:name="Log Payload"
+            doc:id="sapi-patch-log-payload-001"
+            message='#[output application/java --- "Payload -> " ++ write(payload, "application/json")]'/>
+
+        <!-- ── 0. Guardar input y obtener token HCM ─────────────────────── -->
+        <set-variable value="#[payload]" variableName="inputData"
+            doc:name="Save Input Data" doc:id="sapi-patch-save-input-001"/>
+
+        <!-- ── 0.1 Validar comments y personId obligatorios ──────────────────
+             Se LANZA APP:BAD_REQUEST (no se setea httpStatus directo) para entrar por el
+             error-handler global y evitar el reset httpStatus=200 que hace sapi-oracle-main. -->
+        <choice doc:name="comments y personId obligatorios?" doc:id="sapi-patch-choice-comments-001">
+            <when expression="#[isEmpty((vars.inputData.comments default '') as String) or isEmpty((vars.inputData.personId default '') as String)]">
+                <logger level="WARN" doc:name="Log 400 validacion"
+                    message='#[output application/java --- "400 BAD_REQUEST | " ++ flow.name ++ " | faltan campos obligatorios (comments y/o personId)"]'/>
+                <raise-error type="APP:BAD_REQUEST" description="Los campos 'comments' y 'personId' son obligatorios." doc:name="Raise 400 validacion" doc:id="sapi-patch-raise-400-001"/>
+            </when>
+        </choice>
+
+        <set-variable variableName="startDate" value="#[(now() as DateTime)]" doc:name="Set startDate" doc:id="sapi-patch-start-001"/>
+
+        <flow-ref doc:name="HCM Token" doc:id="sapi-patch-hcm-token-001" name="get-hcm-jwt"/>
+
+        <!-- ── 1. Cabecera + días en una sola lectura de Oracle ────────────
+             fields incluye el hijo absenceEntryDetails. Normalmente evita una
+             segunda llamada; si Oracle marca hasMore el subflujo compartido
+             recupera la colección completa con una sola lectura de respaldo. -->
+        <try doc:name="GET Absence Header" doc:id="sapi-patch-get-header-try-001">
+            <http:request method="GET"
+                doc:name="GET Absence Header"
+                doc:id="sapi-patch-get-header-001"
+                config-ref="HTTP_Request_Oracle"
+                path="/hcmRestApi/resources/11.13.18.05/absences/{absenceId}">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Rest-Framework-Version" : "4",
+    "Accept-Encoding"        : "identity"
+}]]]></http:headers>
+                <http:uri-params><![CDATA[#[output application/java
+---
+{
+    "absenceId" : vars.inputData.absenceId as String
+}]]]></http:uri-params>
+                <http:query-params><![CDATA[#[output application/java
+---
+{
+    "fields"   : "personId,absenceTypeId,absenceStatusCd,approvalStatusCd,absenceDispStatus,comments;absenceEntryDetails:PersonAbsenceEntryDetailId,PersonAbsenceEntryId,AbsenceDate,Duration,StartTime,EndTime",
+    "onlyData" : "true"
+                }]]]></http:query-params>
+            </http:request>
+            <set-variable variableName="absenceHeader" value="#[payload]"
+                doc:name="Save Absence Header" doc:id="sapi-patch-save-header-001"/>
+            <set-variable variableName="embeddedDetails"
+                value="#[(payload.absenceEntryDetails default {items: [], count: 0, hasMore: false})]"
+                doc:name="Save Embedded Details" doc:id="sapi-patch-save-embedded-details-001"/>
+            <error-handler>
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP']">
+                    <set-variable variableName="oracleRawStream" value="#[error.errorMessage.payload]" doc:name="Save Oracle Header Error Stream"/>
+                    <set-variable variableName="oracleHttpStatus" value="#[error.errorType.identifier]" doc:name="Save Oracle Header HTTP Status"/>
+                    <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save Oracle Header Error Description"/>
+                    <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#[error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <choice doc:name="Absence Belongs To Employee?" doc:id="sapi-patch-choice-owner-001">
+            <when expression="#[((vars.absenceHeader.personId default '') as String) != ((vars.inputData.personId default '') as String)]">
+                <raise-error type="APP:FORBIDDEN"
+                    description="La ausencia indicada no pertenece al personId recibido."
+                    doc:name="Raise Absence Owner Mismatch" doc:id="sapi-patch-raise-owner-001"/>
+            </when>
+        </choice>
+
+        <!-- absenceStatusCd permanece SUBMITTED después de autorizar, por lo que no
+             demuestra que la solicitud siga pendiente. Solo se modifica AWAITING; cualquier
+             otro estatus se rechaza de forma segura antes del batch. -->
+        <logger level="INFO" doc:name="Log Absence Update Status"
+            doc:id="sapi-patch-log-update-status-001"
+            message='#[output application/java --- "VALIDATE UPDATE STATUS | absenceId=" ++ ((vars.inputData.absenceId default "?") as String) ++ " | absenceStatusCd=" ++ ((vars.absenceHeader.absenceStatusCd default "MISSING") as String) ++ " | approvalStatusCd=" ++ ((vars.absenceHeader.approvalStatusCd default "MISSING") as String) ++ " | absenceDispStatus=" ++ ((vars.absenceHeader.absenceDispStatus default "MISSING") as String)]'/>
+        <choice doc:name="Absence Is Pending?" doc:id="sapi-patch-choice-pending-001">
+            <when expression="#[%dw 2.0
+output application/java
+var displayStatus = upper(trim((vars.absenceHeader.absenceDispStatus default '') as String))
+var approvalStatus = upper(trim((vars.absenceHeader.approvalStatusCd default '') as String))
+---
+not (displayStatus == 'AWAITING' and approvalStatus != 'APPROVED')]">
+                <raise-error type="APP:CONFLICT"
+                    description="Solo se pueden modificar solicitudes de vacaciones pendientes."
+                    doc:name="Raise Non Pending Absence" doc:id="sapi-patch-raise-pending-001"/>
+            </when>
+        </choice>
+
+        <!-- Las fechas nuevas no pueden pasar del último día en que se pueden usar los días
+             de este tipo (aniversario, o 6 meses para pendientes del año pasado). Si no se
+             puede consultar el plan, el error de Oracle se propaga y no se modifica nada. -->
+        <set-variable variableName="planPersonId" value="#[output application/java --- ((vars.absenceHeader.personId default vars.inputData.personId) default '') as String]"
+            doc:name="Set planPersonId" doc:id="sapi-patch-plan-person-001"/>
+        <set-variable variableName="planAbsenceTypeId" value="#[output application/java --- (vars.absenceHeader.absenceTypeId default '') as String]"
+            doc:name="Set planAbsenceTypeId" doc:id="sapi-patch-plan-type-001"/>
+        <set-variable variableName="planAbsenceTypeName" value="#['']"
+            doc:name="Set planAbsenceTypeName" doc:id="sapi-patch-plan-typename-001"/>
+        <try doc:name="Try Resolve Plan Period" doc:id="sapi-patch-plan-period-try-001">
+            <flow-ref name="resolve-vacation-plan-period" doc:name="Resolve Plan Period" doc:id="sapi-patch-plan-period-ref-001"/>
+            <error-handler>
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP']">
+                    <set-variable variableName="oracleRawStream" value="#[error.errorMessage.payload]" doc:name="Save Oracle Plan Error Stream"/>
+                    <set-variable variableName="oracleHttpStatus" value="#[error.errorType.identifier]" doc:name="Save Oracle Plan HTTP Status"/>
+                    <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save Oracle Plan Error Description"/>
+                    <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#[error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <choice doc:name="Dates Within Plan Limit?" doc:id="sapi-patch-choice-limit-001">
+            <when expression="#[%dw 2.0
+output application/java
+var limit = (vars.planPeriod.fechaLimite default '9999-12-31') as String
+---
+not isEmpty(((vars.inputData.dates default []) as Array) filter ((d) -> ((d.date default '') as String) &gt; limit))]">
+                <raise-error type="APP:CONFLICT"
+                    description="#[%dw 2.0
+output application/java
+var limit = (vars.planPeriod.fechaLimite default '') as String
+var limitText = if (isEmpty(limit)) '' else ((limit as Date) as String {format: 'dd/MM/yyyy'})
+var typeName = if (isEmpty((vars.planPeriod.absenceTypeName default '') as String)) 'este tipo de vacaciones' else vars.planPeriod.absenceTypeName as String
+var today = (now() as Date) as String {format: 'yyyy-MM-dd'}
+---
+if (limit &lt; today)
+    'Los días de ' ++ typeName ++ ' vencieron el ' ++ limitText ++ ' y ya no se pueden agendar.'
+else
+    'Los días de ' ++ typeName ++ ' solo se pueden usar hasta el ' ++ limitText ++ '. Elige fechas hasta ese día.']"
+                    doc:name="Raise Date Beyond Plan Limit" doc:id="sapi-patch-raise-limit-001"/>
+            </when>
+        </choice>
+
+        <set-variable variableName="detailAbsenceId"
+            value="#[(vars.inputData.absenceId default '0') as String]"
+            doc:name="Set Detail Absence Id" doc:id="sapi-patch-set-detail-absence-id-001"/>
+        <flow-ref name="resolve-complete-absence-entry-details"
+            doc:name="Resolve Complete Absence Details" doc:id="sapi-patch-resolve-details-001"/>
+
+        <set-variable variableName="oracleDetails" value="#[{items: vars.allDetailItems default []}]"
+            doc:name="Save Complete Oracle Details" doc:id="sapi-patch-save-complete-details-001"/>
+        <logger level="INFO" doc:name="Log Oracle Details Count"
+            doc:id="sapi-patch-log-details-count-001"
+            message='#[output application/java --- "Oracle current details | absenceId=" ++ ((vars.inputData.absenceId default "?") as String) ++ " | count=" ++ (sizeOf(vars.allDetailItems default []) as String)]'/>
+
+        <!-- ── 2. Calcular diferencias en una sola pasada indexada por fecha ── -->
+        <ee:transform doc:name="Calculate Diff" doc:id="sapi-patch-calc-diff-001">
+            <ee:variables>
+                <ee:set-variable variableName="vacationDiff"><![CDATA[%dw 2.0
+output application/java
+var currentDays = (vars.oracleDetails.items default []) as Array
+var requestedDays = (vars.inputData.dates default []) as Array
+var currentByDate = currentDays groupBy ((day) -> (day.AbsenceDate default "") as String)
+var requestedByDate = requestedDays groupBy ((day) -> (day.date default "") as String)
+var toDelete = (currentDays
+    filter ((day) -> isEmpty(requestedByDate[(day.AbsenceDate default "") as String] default [])))
+    map ((day) -> (day.PersonAbsenceEntryDetailId default "") as String)
+var toAdd = requestedDays
+    filter ((day) -> isEmpty(currentByDate[(day.date default "") as String] default []))
+var updateCandidates = (requestedDays
+    filter ((inputDay) -> !isEmpty(currentByDate[(inputDay.date default "") as String] default [])))
+    map (inputDay) -> do {
+        var current = (currentByDate[(inputDay.date default "") as String] default [])[0] default {}
+        var tipo = lower((inputDay.tipo default "c") as String)
+        var expDuration = if (tipo == "m" or tipo == "v") 0.5 else ((inputDay.duration default 1) as Number)
+        var expStart = if (tipo == "v") "13:00" else "08:00"
+        var expEnd = if (tipo == "m") "13:00" else "18:00"
+        ---
+        {
+            date      : inputDay.date as String,
+            detailId  : (current.PersonAbsenceEntryDetailId default "") as String,
+            duration  : expDuration,
+            startTime : expStart,
+            endTime   : expEnd,
+            unchanged : (((current.Duration default -1) as Number) == expDuration)
+                            and (((current.StartTime default "") as String) startsWith expStart)
+                            and (((current.EndTime default "") as String) startsWith expEnd)
+        }
+    }
+var toUpdate = updateCandidates filter !($.unchanged)
+---
+{
+    toDelete      : toDelete,
+    toAdd         : toAdd,
+    toUpdate      : toUpdate,
+    commentChanged: ((vars.absenceHeader.comments default "") as String) != ((vars.inputData.comments default "") as String)
+}]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <set-variable variableName="toDelete" value="#[(vars.vacationDiff.toDelete default []) as Array]"
+            doc:name="Set Days To Delete" doc:id="sapi-patch-set-to-delete-001"/>
+        <set-variable variableName="toAdd" value="#[(vars.vacationDiff.toAdd default []) as Array]"
+            doc:name="Set Days To Add" doc:id="sapi-patch-set-to-add-001"/>
+        <set-variable variableName="toUpdate" value="#[(vars.vacationDiff.toUpdate default []) as Array]"
+            doc:name="Set Days To Update" doc:id="sapi-patch-set-to-update-001"/>
+        <set-variable variableName="commentChanged" value="#[(vars.vacationDiff.commentChanged default false) as Boolean]"
+            doc:name="Set Comment Changed" doc:id="sapi-patch-set-comment-changed-001"/>
+
+        <logger level="INFO" doc:name="Log Diff Summary"
+            doc:id="sapi-patch-log-diff-001"
+            message='#[%dw 2.0 output application/java ---
+"Diff summary | absenceId=" ++ (vars.inputData.absenceId as String)
+++ " | toDelete=" ++ (sizeOf(vars.toDelete default []) as String)
+++ " | toAdd=" ++ (sizeOf(vars.toAdd default []) as String)
+++ " | toUpdate=" ++ (sizeOf(vars.toUpdate default []) as String)
+++ " | commentChanged=" ++ ((vars.commentChanged default false) as String)]'/>
+
+        <!--
+            ══════════════════════════════════════════════════════════════════
+            UNA SOLA LLAMADA BATCH (atómica). Orden de parts:
+            comments → creates → deletes → updates.
+            POST antes de DELETE: Oracle HCM rechaza quedar con 0 días activos.
+            ══════════════════════════════════════════════════════════════════
+        -->
+        <ee:transform doc:name="Build Oracle Batch Request" doc:id="sapi-patch-build-batch-001">
+            <ee:variables>
+                <ee:set-variable variableName="oracleBatchRequest"><![CDATA[%dw 2.0
+output application/json
+var absId = vars.inputData.absenceId as String
+var commentPart =
+    if (vars.commentChanged default false)
+        [{
+            id        : "comments",
+            path      : "/absences/" ++ absId,
+            operation : "update",
+            payload   : { comments: vars.inputData.comments as String }
+        }]
+    else []
+var addParts = (vars.toAdd default []) map (d, idx) -> do {
+    var tipo = lower((d.tipo default "c") as String)
+    ---
+    {
+        id        : "add" ++ ((idx + 1) as String),
+        path      : "/absences/" ++ absId ++ "/child/absenceEntryDetails",
+        operation : "create",
+        payload   : {
+            AbsenceDate : d.date as String,
+            Duration    : if (tipo == "m" or tipo == "v") 0.5 else ((d.duration default 1) as Number),
+            StartTime   : if (tipo == "v") "13:00" else "08:00",
+            EndTime     : if (tipo == "m") "13:00" else "18:00"
+        }
+    }
+}
+var deleteParts = (vars.toDelete default []) map (detId, idx) -> {
+    id        : "del" ++ ((idx + 1) as String),
+    path      : "/absences/" ++ absId ++ "/child/absenceEntryDetails/" ++ (detId as String),
+    operation : "delete"
+}
+var updateParts = (vars.toUpdate default []) map (d, idx) -> {
+    id        : "upd" ++ ((idx + 1) as String),
+    path      : "/absences/" ++ absId ++ "/child/absenceEntryDetails/" ++ (d.detailId as String),
+    operation : "update",
+    payload   : {
+        AbsenceDate : d.date,
+        Duration    : d.duration,
+        StartTime   : d.startTime,
+        EndTime     : d.endTime
+    }
+}
+---
+{ parts: commentPart ++ addParts ++ deleteParts ++ updateParts }]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <set-variable variableName="hasChanges"
+            value="#[sizeOf(vars.oracleBatchRequest.parts default []) &gt; 0]"
+            doc:name="Set Has Changes" doc:id="sapi-patch-set-has-changes-001"/>
+
+        <logger level="INFO" doc:name="LOG Consumo Batch (request)" doc:id="sapi-patch-batchreq-log-001"
+            message='#[output application/java --- "ABSENCES BATCH API REQUEST | " ++ flow.name ++ " | POST /hcmRestApi/resources/11.13.18.05/ | absenceId=" ++ (vars.inputData.absenceId as String) ++ " | parts=" ++ (sizeOf(vars.oracleBatchRequest.parts default []) as String)]'/>
+        <logger level="DEBUG" doc:name="LOG Batch Body" doc:id="sapi-patch-batch-body-log-001"
+            message='#[output application/java --- "ABSENCES BATCH BODY | " ++ write(vars.oracleBatchRequest, "application/json")]'/>
+
+        <!-- ── 3. Batch Oracle — SÍNCRONO. Reintenta transitorios; 4xx se captura y se propaga canónico. -->
+        <choice doc:name="Apply Changes To Oracle?" doc:id="sapi-patch-apply-changes-choice-001">
+            <when expression="#[(vars.hasChanges default false) as Boolean]">
+                <set-variable variableName="updateOutcome" value="#[null]" doc:name="Reset outcome" doc:id="sapi-patch-reset-outcome-001"/>
+                <try doc:name="Try Oracle Batch" doc:id="sapi-patch-try-oracle-batch-001">
+            <until-successful maxRetries="3" millisBetweenRetries="3000" doc:name="Retry transitorios (3x/3s)" doc:id="sapi-patch-retry-001">
+                <try doc:name="Batch inner" doc:id="sapi-patch-try-inner-001">
+                    <http:request method="POST" doc:name="Batch Update Absence Oracle" doc:id="sapi-patch-batch-http-001"
+                        config-ref="HTTP_Request_Oracle" path="/hcmRestApi/resources/11.13.18.05/"
+                        target="oracleResponse" responseTimeout="120000">
+                        <http:body><![CDATA[#[vars.oracleBatchRequest]]]></http:body>
+                        <http:headers><![CDATA[#[output application/java
+---
+{
+    "Rest-Framework-version" : "4",
+    "Content-Type"           : "application/vnd.oracle.adf.batch+json",
+    "Accept-Encoding"        : "gzip"
+}]]]></http:headers>
+                    </http:request>
+                    <set-variable variableName="updateOutcome" value="SUCCESS" doc:name="Mark SUCCESS" doc:id="sapi-patch-mark-success-001"/>
+                    <error-handler>
+                        <!-- HTTP no-transitorio (4xx): capturar SIN propagar → no reintenta -->
+                        <on-error-continue when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT' and error.errorType.identifier != 'INTERNAL_SERVER_ERROR']"
+                            doc:name="Capturar HTTP no-transitorio" doc:id="sapi-patch-capture-http-001">
+                            <set-variable variableName="updateOutcome" value="HTTP_ERROR" doc:name="Mark HTTP_ERROR" doc:id="sapi-patch-mark-httperr-001"/>
+                            <set-variable variableName="oracleHttpStatus" value="#[error.errorType.identifier]" doc:name="Save HTTP status id" doc:id="sapi-patch-save-statusid-001"/>
+                            <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save Error Description" doc:id="sapi-patch-save-desc-001"/>
+                                        <!-- Capturar el body CRUDO y descomprimirlo AQUÍ (Oracle lo manda gzip con
+                                             Content-Type json; si se guarda el stream tal cual, cualquier evaluación
+                                             DataWeave posterior intenta parsearlo como JSON y truena con '\u001f').
+                                             oracleRawStream queda como String plano → el handler global lo recupera
+                                             por su fallback "plain body". Mismo patrón que post-vacation-save. -->
+                                        <set-variable variableName="oracleErrBin" value="#[error.errorMessage.payload]" doc:name="Capture Error Binary" doc:id="sapi-patch-err-bin-001"/>
+                                        <try doc:name="Try Decompress Oracle Error" doc:id="sapi-patch-try-decomp-001">
+                                            <set-payload value="#[vars.oracleErrBin]" doc:name="Set Raw Error Binary" doc:id="sapi-patch-set-gzip-001"/>
+                                            <compression:decompress doc:name="Decompress GZip" doc:id="sapi-patch-decomp-001" target="oracleErrorPayload" targetValue='#[output application/java --- payload as String]'>
+                                                <compression:decompressor>
+                                                    <compression:gzip-decompressor/>
+                                                </compression:decompressor>
+                                            </compression:decompress>
+                                            <error-handler>
+                                                <on-error-continue type="ANY" doc:name="On Decompress Error" doc:id="sapi-patch-decomp-fb-001">
+                                                    <set-variable variableName="oracleErrorPayload" value="#[%dw 2.0
+import try from dw::Runtime
+output application/java
+---
+(try(() -> vars.oracleErrBin as String).result) default '{}']" doc:name="Fallback plain body" doc:id="sapi-patch-decomp-plain-001"/>
+                                                </on-error-continue>
+                                            </error-handler>
+                                        </try>
+                                        <set-variable variableName="oracleRawStream" value="#[vars.oracleErrorPayload]" doc:name="Save Oracle Error Stream" doc:id="sapi-patch-save-stream-001"/>
+                                        <logger level="ERROR" doc:name="Oracle Error Detail" message='#[%dw 2.0
+import friendlyOracleError from dw::OracleErrors
+output application/java
+---
+"ORACLE ERROR | " ++ flow.name
+ ++ " | status=" ++ (vars.oracleHttpStatus default "UNKNOWN")
+ ++ " | motivo=" ++ friendlyOracleError(vars.oracleErrorPayload default "")
+ ++ " | body=" ++ ((vars.oracleErrorPayload default "{}") as String)]'/>
+                        </on-error-continue>
+                        <!-- TIMEOUT / CONNECTIVITY / 500: NO se capturan → se propagan → until-successful reintenta -->
+                    </error-handler>
+                </try>
+            </until-successful>
+            <error-handler>
+                <on-error-propagate type="HTTP:TIMEOUT, APP:TIMEOUT_ERROR" doc:name="On Timeout Exhausted" doc:id="sapi-patch-on-transient-001">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Oracle HCM no respondió a tiempo al actualizar: ' ++ (error.description default '')]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:CONNECTIVITY, HTTP:INTERNAL_SERVER_ERROR, APP:CONNECTIVITY_ERROR" doc:name="On Connectivity Exhausted" doc:id="sapi-patch-on-conn-001">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['No fue posible conectar con Oracle HCM al actualizar: ' ++ (error.description default '')]"/>
+                </on-error-propagate>
+            </error-handler>
+                </try>
+            </when>
+            <otherwise>
+                <set-variable variableName="updateOutcome" value="SUCCESS"
+                    doc:name="Mark No-op Success" doc:id="sapi-patch-mark-noop-success-001"/>
+                <logger level="INFO" doc:name="Skip Oracle Batch"
+                    doc:id="sapi-patch-skip-batch-log-001"
+                    message='#[output application/java --- "NO-OP UPDATE | No se detectaron cambios en comentario ni días | absenceId=" ++ ((vars.inputData.absenceId default "?") as String)]'/>
+            </otherwise>
+        </choice>
+
+        <!-- Si Oracle rechazó (4xx) → propagar el error real. El handler global
+             descomprime vars.oracleRawStream y devuelve el detalle canónico. -->
+        <choice doc:name="Oracle rechazó?" doc:id="sapi-patch-choice-oracle-err-001">
+            <when expression="#[vars.updateOutcome == 'HTTP_ERROR']">
+                <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="Oracle HCM rechazó la actualización." doc:name="Raise Oracle Error" doc:id="sapi-patch-raise-oracle-001"/>
+            </when>
+        </choice>
+
+        <!-- ── 5. ÉXITO: el colaborador recibe la notificación de actualización (si hubo cambios). ── -->
+        <choice doc:name="Notify Employee Update?" doc:id="sapi-patch-choice-notify-001">
+            <when expression="#[vars.hasChanges default false]">
+                <async doc:name="Async Notify SUCCESS" doc:id="sapi-patch-notif-async-001">
+                    <try doc:name="Try Notify SUCCESS" doc:id="sapi-patch-try-notif-success-001">
+                        <http:request method="POST" doc:name="POST Notificacion SUCCESS" doc:id="sapi-patch-notif-success-001"
+                            config-ref="HTTP_Request_SAPI_Vacaciones" path="/notifications">
+                            <http:body><![CDATA[#[%dw 2.0
+output application/json
+---
+{
+    personId  : (vars.inputData.personId default "") as String,
+    tipo      : "VACACION_ACTUALIZADA",
+    titulo    : "Vacaciones actualizadas",
+    mensaje   : "Tu solicitud de vacaciones fue actualizada correctamente.",
+    absenceId : (vars.inputData.absenceId default null)
+}]]]></http:body>
+                            <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+                        </http:request>
+                        <error-handler>
+                            <on-error-continue type="ANY">
+                                <logger level="WARN" message='#[output application/java --- "WARN | No se pudo insertar notificación VACACION_ACTUALIZADA | absenceId=" ++ ((vars.inputData.absenceId default "?") as String)]'/>
+                            </on-error-continue>
+                        </error-handler>
+                    </try>
+                </async>
+            </when>
+            <otherwise>
+                <logger level="INFO" doc:name="Skip No-op Employee Notification"
+                    message='#[output application/java --- "NO-OP UPDATE | Se omite VACACION_ACTUALIZADA porque no hubo cambios | absenceId=" ++ ((vars.inputData.absenceId default "?") as String)]'/>
+            </otherwise>
+        </choice>
+
+        <logger level="INFO" doc:name="Log Update Success"
+            message='#[output application/java --- "UPDATE SUCCESS | " ++ flow.name ++ " | absenceId=" ++ (vars.inputData.absenceId as String) ++ " | agregadas=" ++ (sizeOf(vars.toAdd default []) as String) ++ " eliminadas=" ++ (sizeOf(vars.toDelete default []) as String) ++ " actualizadas=" ++ (sizeOf(vars.toUpdate default []) as String)]'/>
+
+        <!-- ── 6. Respuesta SÍNCRONA con el resultado real ── -->
+        <ee:transform doc:name="Format Success Response" doc:id="sapi-patch-vacation-response-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    data: {
+        status       : "SUCCESS",
+        message      : "Solicitud de vacaciones actualizada correctamente en Oracle HCM.",
+        agregadas    : sizeOf(vars.toAdd default []),
+        eliminadas   : sizeOf(vars.toDelete default []),
+        actualizadas : sizeOf(vars.toUpdate default [])
+    },
+    meta: {
+        status        : "SUCCESS",
+        time_elapsed  : (((now() as DateTime) - vars.startDate) as Number {unit: "milliseconds"}) as String ++ "ms",
+        id_transaction: "vacaciones_v1_" ++ (correlationId as String default "")
+    }
+}]]></ee:set-payload>
+            </ee:message>
+            <ee:variables>
+                <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Log 200 Sent"
+            message='#[output application/java --- "200 OK | " ++ flow.name ++ " | update aplicado en Oracle | absenceId=" ++ (vars.inputData.absenceId default "?")]'/>
+
+    </flow>
+</mule>

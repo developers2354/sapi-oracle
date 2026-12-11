@@ -1,0 +1,326 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:munit="http://www.mulesoft.org/schema/mule/munit"
+      xmlns:munit-tools="http://www.mulesoft.org/schema/mule/munit-tools"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/munit http://www.mulesoft.org/schema/mule/munit/current/mule-munit.xsd
+        http://www.mulesoft.org/schema/mule/munit-tools http://www.mulesoft.org/schema/mule/munit-tools/current/mule-munit-tools.xsd
+        http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <munit:config name="get-vacation-details-test-config"/>
+
+    <munit:test name="vacation-details-maps-and-orders-embedded-days-test"
+                description="Ordena los hijos expandidos y clasifica medios días y día completo sin consultar el endpoint hijo.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="flow-ref">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="name" whereValue="#[&quot;get-hcm-jwt&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-oracle-vdet-header-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/json" value='#[output application/json --- {
+                        items: [{
+                            comments: "Viaje familiar",
+                            startDate: "2026-09-25",
+                            endDate: "2026-09-27",
+                            duration: 2,
+                            formattedDuration: "2 Días",
+                            absenceDispStatus: "Autorizada",
+                            lastUpdateDate: "2026-08-19T10:00:00+00:00",
+                            absenceEntryDetails: {
+                                items: [
+                                    {
+                                        PersonAbsenceEntryDetailId: 300004892006610,
+                                        PersonAbsenceEntryId: 300004892006607,
+                                        AbsenceDate: "2026-09-27",
+                                        AbsenceDatetime: "2026-09-27T08:00:00+00:00",
+                                        AbsenceEndDatetime: "2026-09-27T18:00:00+00:00",
+                                        Duration: 1,
+                                        StartTime: "08:00",
+                                        EndTime: "18:00"
+                                    },
+                                    {
+                                        PersonAbsenceEntryDetailId: 300004892006609,
+                                        PersonAbsenceEntryId: 300004892006607,
+                                        AbsenceDate: "2026-09-26",
+                                        AbsenceDatetime: "2026-09-26T08:00:00+00:00",
+                                        AbsenceEndDatetime: "2026-09-26T13:00:00+00:00",
+                                        Duration: 0.5,
+                                        StartTime: "08:00",
+                                        EndTime: "13:00"
+                                    },
+                                    {
+                                        PersonAbsenceEntryDetailId: 300004892006608,
+                                        PersonAbsenceEntryId: 300004892006607,
+                                        AbsenceDate: "2026-09-25",
+                                        AbsenceDatetime: "2026-09-25T13:00:00+00:00",
+                                        AbsenceEndDatetime: "2026-09-25T18:00:00+00:00",
+                                        Duration: 0.5,
+                                        StartTime: "13:00",
+                                        EndTime: "18:00"
+                                    }
+                                ],
+                                count: 3,
+                                hasMore: false
+                            }
+                        }]
+                    }]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Detail Request">
+                <munit:payload value="#[null]"/>
+                <munit:variables>
+                    <munit:variable key="absenceId" value="#[300004892006607]"/>
+                    <munit:variable key="personId" value="#[300000000000101]"/>
+                </munit:variables>
+            </munit:set-event>
+            <flow-ref name="get-vacation-details-flow"/>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[payload[0].days map $.AbsenceDate]"
+                                     is='#[MunitTools::equalTo(["2026-09-25", "2026-09-26", "2026-09-27"])]'/>
+            <munit-tools:assert-that expression="#[payload[0].days map $.'type']"
+                                     is='#[MunitTools::equalTo(["Vespertino", "Matutino", "Completo"])]'/>
+            <munit-tools:assert-that expression="#[payload[0].days map $.PersonAbsenceEntryDetailId]"
+                                     is="#[MunitTools::equalTo([300004892006608, 300004892006609, 300004892006610])]"/>
+            <munit-tools:verify-call processor="http:request" times="0">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-shared-get-absence-details-001&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="vacation-details-without-children-returns-empty-days-test"
+                description="Una ausencia sin hijos mantiene el detalle y devuelve days vacío.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="flow-ref">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="name" whereValue="#[&quot;get-hcm-jwt&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-oracle-vdet-header-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/json" value='#[output application/json --- {
+                        items: [{
+                            comments: "Sin desglose",
+                            startDate: "2026-09-25",
+                            endDate: "2026-09-25",
+                            duration: 1,
+                            formattedDuration: "1 Día",
+                            absenceDispStatus: "Autorizada",
+                            lastUpdateDate: "2026-08-19T10:00:00+00:00",
+                            absenceEntryDetails: { items: [], count: 0, hasMore: false }
+                        }]
+                    }]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Detail Request Without Children">
+                <munit:payload value="#[null]"/>
+                <munit:variables>
+                    <munit:variable key="absenceId" value="#[300004892006607]"/>
+                    <munit:variable key="personId" value="#[300000000000101]"/>
+                </munit:variables>
+            </munit:set-event>
+            <flow-ref name="get-vacation-details-flow"/>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[payload[0].days]" is="#[MunitTools::equalTo([])]"/>
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="vacation-details-fetches-one-complete-child-page-test"
+                description="Reemplaza el subconjunto expandido con una sola lectura completa y después aplica limit/offset del cliente.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="flow-ref">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="name" whereValue="#[&quot;get-hcm-jwt&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-oracle-vdet-header-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/json" value='#[output application/json --- {
+                        items: [{
+                            comments: "Paginada",
+                            startDate: "2026-09-25",
+                            endDate: "2026-09-26",
+                            duration: 1,
+                            formattedDuration: "1 Día",
+                            absenceDispStatus: "Autorizada",
+                            lastUpdateDate: "2026-08-19T10:00:00+00:00",
+                            absenceEntryDetails: {
+                                items: (1 to 25) map (index) -> {
+                                    PersonAbsenceEntryDetailId: 300004892006607 + index
+                                },
+                                count: 25,
+                                hasMore: true
+                            }
+                        }]
+                    }]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-shared-get-absence-details-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/json" value='#[output application/json --- {
+                        items: (1 to 26) map (index) -> {
+                            PersonAbsenceEntryDetailId: 300004892006607 + index,
+                            PersonAbsenceEntryId: 300004892006607,
+                            AbsenceDate: "2026-09-25",
+                            AbsenceDatetime: "2026-09-25T08:00:00+00:00",
+                            AbsenceEndDatetime: "2026-09-25T13:00:00+00:00",
+                            Duration: 0.5,
+                            StartTime: "08:00",
+                            EndTime: "13:00"
+                        },
+                        count: 26,
+                        hasMore: false
+                    }]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Complete Child Detail Request">
+                <munit:payload value="#[null]"/>
+                <munit:variables>
+                    <munit:variable key="absenceId" value="#[300004892006607]"/>
+                    <munit:variable key="personId" value="#[300000000000101]"/>
+                    <munit:variable key="limit" value="#[1]"/>
+                    <munit:variable key="offset" value="#[1]"/>
+                </munit:variables>
+            </munit:set-event>
+            <flow-ref name="get-vacation-details-flow"/>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[sizeOf(vars.allDetailItems)]"
+                                     is="#[MunitTools::equalTo(26)]"/>
+            <munit-tools:assert-that expression="#[vars.allDetailItems[-1].PersonAbsenceEntryDetailId]"
+                                     is="#[MunitTools::equalTo(300004892006633)]"/>
+            <munit-tools:assert-that expression="#[sizeOf(payload[0].days)]" is="#[MunitTools::equalTo(1)]"/>
+            <munit-tools:assert-that expression="#[payload[0].days map $.PersonAbsenceEntryDetailId]"
+                                     is="#[MunitTools::equalTo([300004892006609])]"/>
+            <munit-tools:assert-that expression="#[payload[0].days map $.'type']"
+                                     is='#[MunitTools::equalTo(["Matutino"])]'/>
+            <munit-tools:verify-call processor="http:request" times="1">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-shared-get-absence-details-001&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="vacation-details-rejects-incomplete-final-page-test"
+                description="Nunca devuelve una lista parcial si la lectura interna de 60 elementos todavía indica hasMore."
+                expectedErrorType="APP:ORACLE_ERROR_RESPONSE">
+        <munit:behavior>
+            <munit-tools:mock-when processor="flow-ref">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="name" whereValue="#[&quot;get-hcm-jwt&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-oracle-vdet-header-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/json" value='#[output application/json --- {
+                        items: [{
+                            comments: "Incompleta",
+                            startDate: "2026-09-25",
+                            endDate: "2026-09-25",
+                            duration: 0.5,
+                            formattedDuration: "0.5 Días",
+                            absenceDispStatus: "Autorizada",
+                            lastUpdateDate: "2026-08-19T10:00:00+00:00",
+                            absenceEntryDetails: { items: [], count: 0, hasMore: true }
+                        }]
+                    }]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-shared-get-absence-details-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/json" value='#[output application/json --- {
+                        items: [{
+                            PersonAbsenceEntryDetailId: 300004892006608,
+                            PersonAbsenceEntryId: 300004892006607,
+                            AbsenceDate: "2026-09-25",
+                            AbsenceDatetime: "2026-09-25T13:00:00+00:00",
+                            AbsenceEndDatetime: "2026-09-25T18:00:00+00:00",
+                            Duration: 0.5,
+                            StartTime: "13:00",
+                            EndTime: "18:00"
+                        }],
+                        count: 1,
+                        hasMore: true
+                    }]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Incomplete Detail Request">
+                <munit:payload value="#[null]"/>
+                <munit:variables>
+                    <munit:variable key="absenceId" value="#[300004892006607]"/>
+                    <munit:variable key="personId" value="#[300000000000101]"/>
+                </munit:variables>
+            </munit:set-event>
+            <flow-ref name="get-vacation-details-flow"/>
+        </munit:execution>
+    </munit:test>
+
+    <munit:test name="vacation-details-not-found-keeps-empty-response-test"
+                description="Una ausencia numérica inexistente conserva la respuesta vacía actual.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="flow-ref">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="name" whereValue="#[&quot;get-hcm-jwt&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-oracle-vdet-header-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/json" value='#[output application/json --- { items: [], count: 0, hasMore: false }]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Missing Detail Request">
+                <munit:payload value="#[null]"/>
+                <munit:variables>
+                    <munit:variable key="absenceId" value="#[999999999999999]"/>
+                    <munit:variable key="personId" value="#[300000000000101]"/>
+                </munit:variables>
+            </munit:set-event>
+            <flow-ref name="get-vacation-details-flow"/>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[payload]" is="#[MunitTools::equalTo([])]"/>
+        </munit:validation>
+    </munit:test>
+
+</mule>

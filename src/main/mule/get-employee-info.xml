@@ -1,0 +1,224 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+	xmlns="http://www.mulesoft.org/schema/mule/core"
+	xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+	<flow name="get-employee-info-flow">
+		<set-variable variableName="flowStart" value="#[now()]" doc:name="Set flowStart" doc:id="sapi-oracle-ei-flowstart-001" />
+		<logger level="INFO" message='#["Executing | " ++ flow.name ++ " - Get Employee Info by Worker Number: " ++ (vars.workerNumber default "")]' />
+		<flow-ref doc:name="HCM Token" doc:id="a0a9b8d9-7b73-436e-a374-5a2908601527" name="get-hcm-jwt"/>
+		<logger level="INFO" doc:name="Timing: JWT" doc:id="sapi-oracle-ei-timing-jwt-001"
+			message='#["TIMING | " ++ flow.name ++ " | HCM-JWT done | " ++ ((now() - vars.flowStart) as Number {unit: "milliseconds"}) as String ++ "ms"]' />
+		<set-variable variableName="stepStart" value="#[now()]" doc:name="Set stepStart" doc:id="sapi-oracle-ei-stepstart-001" />
+		<try doc:name="Try" doc:id="18a71f98-0971-40df-bad3-9aca694bbab8" >
+			<http:request doc:name="Request EmploymentInfo" config-ref="HTTP_Request_Oracle" path="/hcmRestApi/resources/11.13.18.05/employmentInfo" target="oracleMsg" targetValue="#[message]">
+			<http:headers><![CDATA[#[output application/java
+---
+{
+    "Accept-Encoding" : "gzip",
+	"Rest-Framework-version" : "4"
+}]]]></http:headers>
+			<http:query-params><![CDATA[#[output application/java
+---
+{
+	// PersonId (indexado, lo manda bapi) es ~0.7 s más rápido que WorkerNumber (sin índice)
+	"q" : if ((vars.lookupPersonId default "") matches /^[0-9]{1,20}$/) ("PersonId=" ++ vars.lookupPersonId) else ("WorkerNumber=" ++ vars.workerNumber),
+	"fields" : "PersonId,PersonNumber,AssignmentNumber,DisplayName,DepartmentName,LegalEmployerName,DateStart,AssignmentId,LegalEntityId,JobCode,JobName,PositionCode,PositionName,ManagerFlag;managers:ManagerName,ManagerType,ManagerId;assignmentsDFF:DivisionAsignacion,CentroAsignacion",
+	"expand" : "managers,assignmentsDFF",
+	"onlyData" : "true"
+}]]]></http:query-params>
+		</http:request>
+			<flow-ref name="oracle-gunzip-subflow" doc:name="Descomprimir gzip" doc:id="sapi-ei-emp-gz-001" />
+			<set-variable variableName="employmentResponse" value="#[vars.oracleBody]" doc:name="employmentResponse" doc:id="sapi-ei-emp-gz-002" />
+			<set-variable value='#[vars.employmentResponse.items[0].PersonId default "0"]' doc:name="Set PersonId" variableName="personId" />
+			<set-variable value='#[vars.employmentResponse.items[0].AssignmentId default "0"]' doc:name="Set AssignmentId" doc:id="sapi-oracle-ei-assignmentid-001" variableName="assignmentId" />
+			<set-variable variableName="includePhotoFlag" doc:name="Set includePhotoFlag"
+				value='#[do {
+					var includePhotoRaw = upper(((vars.includePhoto default "true") as String) replace /\s+/ with "")
+					---
+					not (includePhotoRaw == "FALSE" or includePhotoRaw == "0" or includePhotoRaw == "N" or includePhotoRaw == "NO")
+				}]' />
+			<logger level="INFO" doc:name="Timing: EmploymentInfo" doc:id="sapi-oracle-ei-timing-emp-001"
+				message='#["TIMING | " ++ flow.name ++ " | EmploymentInfo done | step=" ++ ((now() - vars.stepStart) as Number {unit: "milliseconds"}) as String ++ "ms | total=" ++ ((now() - vars.flowStart) as Number {unit: "milliseconds"}) as String ++ "ms"]' />
+			<set-variable variableName="stepStart" value="#[now()]" doc:name="Reset stepStart" doc:id="sapi-oracle-ei-stepstart-sg-001" />
+			<scatter-gather doc:name="Scatter-Gather" doc:id="bd7e8561-260d-4e05-b40c-7f85ca0adf2e" >
+			<route >
+			<choice doc:name="Choice includePhoto" doc:id="sapi-oracle-ei-choice-photo-001">
+				<when expression="#[(vars.includePhotoFlag default true)]">
+					<http:request doc:name="Request Person Images" config-ref="HTTP_Request_Oracle" path="/hcmRestApi/resources/11.13.18.05/personImages" target="oracleMsg" targetValue="#[message]">
+						<http:headers><![CDATA[#[output application/java
+---
+{
+    "Accept-Encoding" : "gzip",
+	"Rest-Framework-version" : "4"
+}]]]></http:headers>
+						<http:uri-params><![CDATA[#[output application/java
+---
+{
+	"personId" : vars.personId
+}]]]></http:uri-params>
+						<http:query-params><![CDATA[#[output application/java
+---
+{
+	"fields" : "PhotoId,Photo",
+	"finder" : "findData;PersonId=" ++ (vars.personId default "0") ++ ",BusinessProcess=ChangePhoto"
+}]]]></http:query-params>
+					</http:request>
+					<flow-ref name="oracle-gunzip-subflow" doc:name="Descomprimir gzip" doc:id="sapi-ei-img-gz-001" />
+					<set-variable variableName="personImagesResponse" value="#[vars.oracleBody]" doc:name="personImagesResponse" doc:id="sapi-ei-img-gz-002" />
+				</when>
+				<otherwise>
+					<set-variable variableName="personImagesResponse" value='#[output application/java --- {"items": []}]' doc:name="Skip Person Images" doc:id="sapi-oracle-ei-skip-photo-001"/>
+				</otherwise>
+			</choice>
+			</route>
+			<route >
+				<http:request doc:name="Request Seniority Dates" config-ref="HTTP_Request_Oracle" path="/hcmRestApi/resources/11.13.18.05/employmentSeniorityDatesAll" target="seniorityDatesResponse" method="GET">
+					<http:headers ><![CDATA[#[output application/java
+---
+{
+	"REST-Framework-Version" : "4"
+}]]]></http:headers>
+						<http:query-params><![CDATA[#[output application/java
+---
+{
+	"q" : "PersonId=" ++ (vars.personId default "0") ++ " and SeniorityDateCode in ('GCP_MEX_EL_R','GCP_MEX_EMP_P') and AssignmentStatusType!='INACTIVE'",
+	"fields" : "SeniorityDate,SeniorityDateCode,ExitDate",
+	"finder" : "findByEffectiveDate;RequestedEffectiveDate=" ++ (now() as String {format: "yyyy-MM-dd"}),
+	"onlyData" : "true"
+}]]]></http:query-params>
+				</http:request>
+			</route>
+			<route >
+				<!-- Categoria de empleado (tipo de nomina): GCP_DIR = Directivos, GCP_TRAB = Trabajadores.
+				     No viene en employmentInfo; vive en workers -> workRelationships.assignments.WorkerCategory
+				     (equivale a asg.employee_category del reporte BIP de team-data).
+				     Aislada: si falla, el empleado sale sin categoria pero no rompe el flujo. -->
+				<try doc:name="Try Worker Category" doc:id="sapi-oracle-ei-try-category-001">
+					<http:request doc:name="Request Worker Category" doc:id="sapi-oracle-ei-http-category-001" config-ref="HTTP_Request_Oracle" path="/hcmRestApi/resources/11.13.18.05/workers" target="oracleMsg" targetValue="#[message]" method="GET">
+						<http:headers><![CDATA[#[output application/java
+---
+{
+    "Accept-Encoding" : "gzip",
+	"Rest-Framework-version" : "4"
+}]]]></http:headers>
+						<http:query-params><![CDATA[#[output application/java
+---
+{
+	"q" : "PersonId=" ++ (vars.personId default "0"),
+	"expand" : "workRelationships.assignments",
+	"onlyData" : "true"
+}]]]></http:query-params>
+					</http:request>
+					<flow-ref name="oracle-gunzip-subflow" doc:name="Descomprimir gzip" doc:id="sapi-ei-wrk-gz-001" />
+					<set-variable variableName="workerResponse" value="#[vars.oracleBody]" doc:name="workerResponse" doc:id="sapi-ei-wrk-gz-002" />
+					<error-handler>
+						<on-error-continue type="ANY" logException="false" doc:name="Sin categoria" doc:id="sapi-oracle-ei-category-degrade-001">
+							<logger level="WARN" doc:name="Log Worker Category Error" doc:id="sapi-oracle-ei-category-log-001"
+								message='#["WARN | " ++ flow.name ++ " | No se pudo obtener WorkerCategory | personId=" ++ (vars.personId default "") ++ " | " ++ (error.description default "")]' />
+							<set-variable variableName="workerResponse" value='#[output application/java --- {"items": []}]' doc:name="workerResponse vacio" doc:id="sapi-oracle-ei-category-empty-001"/>
+						</on-error-continue>
+					</error-handler>
+				</try>
+			</route>
+			</scatter-gather>
+
+			<logger level="INFO" doc:name="Timing: Parallel Requests" doc:id="96a3122e-0a3e-4e33-b856-38ec247daf66"
+				message='#["TIMING | " ++ flow.name ++ " | Photo / Seniority steps done | includePhoto=" ++ ((vars.includePhotoFlag default true) as String) ++ " | step=" ++ ((now() - vars.stepStart) as Number {unit: "milliseconds"}) as String ++ "ms | total=" ++ ((now() - vars.flowStart) as Number {unit: "milliseconds"}) as String ++ "ms"]' />
+		        <error-handler>
+            <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                <!-- Descompresión gzip + log + response centralizados en handler global de sapi-oracle-main -->
+                <set-variable variableName="oracleRawStream"      value="#[error.errorMessage.payload]" doc:name="Save Oracle Error Stream"/>
+                <set-variable variableName="oracleHttpStatus"     value="#[error.errorType.identifier]" doc:name="Save Oracle HTTP Status"/>
+                <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save Oracle Error Description"/>
+                <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#[error.description]"/>
+            </on-error-propagate>
+            <on-error-propagate type="HTTP:CONNECTIVITY">
+                <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to Oracle: ' ++ error.description]"/>
+            </on-error-propagate>
+            <on-error-propagate type="HTTP:TIMEOUT">
+                <raise-error type="APP:TIMEOUT_ERROR" description="#['Oracle request timed out: ' ++ error.description]"/>
+            </on-error-propagate>
+        </error-handler>
+    </try>
+
+		<ee:transform doc:name="Format Response" doc:id="f66631ed-8354-4b8b-beae-359ad2e5acbf">
+			<ee:message>
+				<ee:set-payload><![CDATA[%dw 2.0
+output application/json
+
+// Extraer lista de items usando vars (o vars según tu flujo)
+var itemsList = vars.employmentResponse.items default []
+
+// Ordenar por fecha ISO como String e invertir el array con [-1 to 0]
+var sortedItems = if (isEmpty(itemsList)) [] 
+                  else (itemsList orderBy $.DateStart)[-1 to 0]
+
+var emp = sortedItems[0] default {}
+
+var photo = vars.personImagesResponse default {}
+var seniorityData = vars.seniorityDatesResponse.items default []
+
+var managersList = emp.managers.items default []
+var assignmentsDFFList = emp.assignmentsDFF.items default []
+var photosList = photo.items default []
+
+// Filtrado de las fechas de antigüedad priorizando registros activos (ExitDate nulo)
+var elrRecord = (seniorityData filter ($.SeniorityDateCode == "GCP_MEX_EL_R" and $.ExitDate == null))[0] 
+                default (seniorityData filter ($.SeniorityDateCode == "GCP_MEX_EL_R"))[0]
+
+var emppRecord = (seniorityData filter ($.SeniorityDateCode == "GCP_MEX_EMP_P" and $.ExitDate == null))[0] 
+                 default (seniorityData filter ($.SeniorityDateCode == "GCP_MEX_EMP_P"))[0]
+
+// Construcción de cadenas concatenadas para Job y Position
+var fullJobName = (emp.JobCode as String default "" ) ++ " - " ++ (emp.JobName as String default "")
+var fullPositionName = (emp.PositionCode as String default "" ) ++ " - " ++ (emp.PositionName as String default "")
+
+// Categoria de empleado: se toma de la misma asignacion que employmentInfo (AssignmentId);
+// si no coincide, la asignacion primaria vigente de la relacion laboral primaria.
+var workRelList = vars.workerResponse.items[0].workRelationships.items default []
+var allAssignments = flatten(workRelList map ((wr) -> wr.assignments.items default []))
+var primaryRel = (workRelList filter ((r) -> (r.PrimaryFlag default false) == true))[0] default (workRelList[0] default {})
+var primaryAssignments = primaryRel.assignments.items default []
+var workerAssignment = (allAssignments filter ((a) -> (a.AssignmentId as String default "") == (emp.AssignmentId as String default "-")))[0]
+    default ((primaryAssignments filter ((a) -> ((a.PrimaryFlag default false) == true) and ((a.EffectiveLatestChange default "") == "Y")))[0]
+    default (primaryAssignments[0] default {}))
+var categoryCode = workerAssignment.WorkerCategory as String default ""
+var categoryLabel =
+    if (categoryCode == "GCP_TRAB") "Trabajadores"
+    else if (categoryCode == "GCP_DIR") "Directivos"
+    else categoryCode
+
+---
+{
+    "personId": emp.PersonId as String default "",
+    "personNumber": emp.PersonNumber as String default "",
+    "assignmentNumber": emp.AssignmentNumber as String default "",
+    "jobName": fullJobName,
+    "positionName": fullPositionName,
+    "name": emp.DisplayName as String default "",
+    "department": emp.DepartmentName as String default "",
+    "center": (assignmentsDFFList.CentroAsignacion)[0] as String default "",    
+    "company": emp.LegalEmployerName as String default "",
+    "hireDate": emp.DateStart as String default "",
+    "seniority": elrRecord.SeniorityDate as String default (emp.DateStart as String default ""),
+    "managerName": (managersList filter ($.ManagerType == "Line manager"))[0].ManagerName default (managersList[0].ManagerName default ""),
+    "managerId": (managersList filter ($.ManagerId != ""))[0].ManagerId default (managersList[0].ManagerId default ""),
+    "assignmentId": emp.AssignmentId as String default "",
+    "legalEntityId": emp.LegalEntityId as String default "",
+    "photo": (photosList.Photo)[0] as String default "",
+    "managerFlag": emp.ManagerFlag default false,
+    "employeeCategoryCode": categoryCode,
+    "employeeCategory": categoryLabel,
+    "isDirectivo": categoryCode == "GCP_DIR"
+}]]></ee:set-payload>
+			</ee:message>
+		</ee:transform>
+		
+<logger level="INFO" doc:name="Timing: Total SAPI-Oracle" doc:id="sapi-oracle-ei-timing-total-001"
+        message='#[output application/java --- "TIMING | " ++ flow.name ++ " | TOTAL done | " ++ ((now() - vars.flowStart) as Number {unit: "milliseconds"}) as String ++ "ms | personId=" ++ (payload.personId default "") ++ " | managerFlag=" ++ (payload.managerFlag as String default "false") ++ " | employeeCategory=" ++ (payload.employeeCategoryCode default "")]' />
+
+	</flow>
+</mule>

@@ -1,0 +1,57 @@
+# Propiedades NO sensibles especificas de este entorno.
+# (Las comunes van en common.yaml; las sensibles en config/secured/.)
+# El api.id de API Manager se inyecta como variable de entrada en el deploy: -Dapi.id=<ID>.
+
+# --- Funcionalidad nueva (reportes, catálogos, autoaprobación, KPIs de equipo) ---
+# Las credenciales de BI Publisher (bip.user / bip.password) NO van aquí: son propiedades seguras de Runtime Manager.
+http:
+  listener.readTimeout: "230000"
+
+bip:
+  report:
+    general:
+      path: "/Custom/Integraciones_OCloud/Ausencias/reporte-general/Reporte_REP.xdo"
+    terminations:
+      path: "/Custom/Integraciones_OCloud/Ausencias/liquidaciones/Bajas_REP.xdo"
+    autoapproval:
+      path: "/Custom/Integraciones_OCloud/Ausencias/autoaprobacion/Autoaprobacion_REP.xdo"
+    teamkpis:
+      path: "/Custom/Integraciones_OCloud/Ausencias/Team-KPIs/Team-KPIs_REP.xdo"
+    liquidacion:
+      path: "/Custom/Integraciones_OCloud/Ausencias/liquidaciones/dias-pagar/LiquidacionesDiasPendientesPagar_REP.xdo"
+      # Vigencia legal de días de periodos anteriores, en meses desde su generación (LFT)
+      mesesVigencia: "18"
+    dateFormat: "yyyy-MM-dd"
+    defaultLimit: "100"
+    timeoutMs: "200000"
+    export:
+      maxRows: "500000"
+      xlsxMaxRows: "50000"
+
+# Catálogos de combos de Reportes (Oracle HCM REST). limit = filas por página (máx. 500).
+oracle:
+  catalog:
+    limit: "500"
+    maxPages: "20"
+    legalEmployers:
+      path: "/hcmRestApi/resources/11.13.18.05/legalEmployersLov"
+    directions:
+      path: "/hcmRestApi/resources/11.13.18.05/organizations"
+    departments:
+      path: "/hcmRestApi/resources/11.13.18.05/organizations"
+
+# Autoaprobación de vacaciones (RF7/RF8). Cron Quartz, zona America/Mexico_City.
+autoapproval:
+  enabled: "true"
+  cron:
+    main: "0 5 0 * * ?"
+    retry: "0 0 7 * * ?"
+  goLiveDate: "2026-11-21"
+  lookbackDays: "3"
+  maxPerRun: "500"
+
+# KPIs de la pantalla Estructura (foto por gerente en Postgres team_kpis_snapshot)
+teamKpis:
+  enabled: "true"
+  cron: "0 0 6-22 * * ?"
+  batchSize: "2000"

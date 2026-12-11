@@ -1,0 +1,196 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <flow name="get-vacation-summary-flow" doc:id="sapi-get-vacation-summary-001">
+
+        <logger level="INFO" doc:name="Logger Inicio"
+            message='#["Executing | " ++ flow.name ++ " | personId=" ++ (attributes.uriParams.personId default "") ++ " | role=" ++ (attributes.queryParams.role default "EMPLOYEE") ++ " | limit=" ++ (attributes.queryParams.limit default "500") ++ " | offset=" ++ (attributes.queryParams.offset default "0")]' />
+
+        <set-variable variableName="personId" value="#[attributes.uriParams.personId]" doc:name="Set personId" doc:id="sapi-var-vsum-personid-001" />
+        <set-variable variableName="role" value="#[attributes.queryParams.role default 'EMPLOYEE']" doc:name="Set role" doc:id="sapi-var-vsum-role-001" />
+        <set-variable variableName="limit" value="#[attributes.queryParams.limit default '500']" doc:name="Set limit" doc:id="sapi-var-vsum-limit-001" />
+        <set-variable variableName="offset" value="#[attributes.queryParams.offset default '0']" doc:name="Set offset" doc:id="sapi-var-vsum-offset-001" />
+        <set-variable variableName="month" value="#[attributes.queryParams.month default '']" doc:name="Set month" doc:id="sapi-var-vsum-month-001" />
+        <set-variable variableName="year" value="#[attributes.queryParams.year default '']" doc:name="Set year" doc:id="sapi-var-vsum-year-001" />
+
+        <set-variable variableName="oracleQuery" doc:name="Build Oracle Query" doc:id="sapi-var-vsum-oracle-query-001"
+            value="#[%dw 2.0
+output application/java
+var base = 'personId=' ++ (vars.personId default '')
+var roleUpper = upper(vars.role default 'EMPLOYEE')
+var rolesConFiltro = ['MANAGER', 'SUBSTITUTE', 'SUBTITUTE', 'SUPLENTE']
+var agregarFiltroEstatus = rolesConFiltro contains roleUpper
+
+var mes = vars.month default ''
+var anio = vars.year default ''
+var tieneFiltroPeriodo = (mes != '') and (anio != '')
+var mesNum = if (tieneFiltroPeriodo) (mes as Number) else 0
+var anioNum = if (tieneFiltroPeriodo) (anio as Number) else 0
+var diasEnMes = if ([1,3,5,7,8,10,12] contains mesNum) 31
+               else if ([4,6,9,11] contains mesNum) 30
+               else if (mesNum == 2) (if ((anioNum mod 4 == 0) and ((anioNum mod 100 != 0) or (anioNum mod 400 == 0))) 29 else 28)
+               else 0
+var mesPad = if (mesNum &lt; 10) ('0' ++ (mesNum as String)) else (mesNum as String)
+var diasPad = if (diasEnMes &lt; 10) ('0' ++ (diasEnMes as String)) else (diasEnMes as String)
+var primerDia = (anioNum as String) ++ '-' ++ mesPad ++ '-01'
+var ultimoDia = (anioNum as String) ++ '-' ++ mesPad ++ '-' ++ diasPad
+var filtroPeriodo = if (tieneFiltroPeriodo) (&quot; and startDate &lt;= '&quot; ++ ultimoDia ++ &quot;' and endDate &gt;= '&quot; ++ primerDia ++ &quot;'&quot;) else ''
+---
+base
+++ (if (agregarFiltroEstatus) &quot; and absenceDispStatus in ('AWAITING','SCHEDULED','INPROGRESS')&quot; else '')
+++ filtroPeriodo]" />
+
+        <flow-ref doc:name="HCM Token" doc:id="sapi-vsum-hcm-token-001" name="get-hcm-jwt" />
+
+        <logger level="INFO" doc:name="LOG Consumo Ausencias (request)" doc:id="sapi-vsum-absreq-log-001"
+            message='#[output application/java --- "ABSENCES API REQUEST | " ++ flow.name ++ " | GET /hcmRestApi/resources/11.13.18.05/absences | q=" ++ (vars.oracleQuery default "") ++ " | fields=personAbsenceEntryId,absenceTypeId,absenceType,absenceDispStatus,startDate,endDate,duration,startTime,endTime,comments | limit=" ++ (vars.limit default "") ++ " | offset=" ++ (vars.offset default "") ++ " | onlyData=true"]' />
+
+        <try doc:name="Try Oracle Call" doc:id="sapi-try-vac-summary-001">
+            
+            <scatter-gather doc:name="Scatter gather" doc:id="uhmmrg">
+                <route>
+                    <http:request doc:name="GET Absences by Person" doc:id="sapi-oracle-vac-summary-001" config-ref="HTTP_Request_Oracle" path="/hcmRestApi/resources/11.13.18.05/absences" target="oracleMsg" targetValue="#[message]">
+                        <http:headers><![CDATA[#[output application/java
+---
+{
+    "Accept-Encoding" : "gzip",
+    "Rest-Framework-version" : "4"
+}]]]></http:headers>
+                        <http:query-params><![CDATA[#[output application/java
+---
+{
+    "q"            : vars.oracleQuery,
+    // absenceEntryDetails (hijo) trae la duracion de cada dia para identificar los medios dias
+    "fields"       : "personAbsenceEntryId,absenceTypeId,absenceType,absenceDispStatus,startDate,endDate,duration,startTime,endTime,comments;absenceEntryDetails:AbsenceDate,Duration",
+    "orderBy"      : "startDate:desc,personAbsenceEntryId:desc",
+    "limit"        : vars.limit,
+    "offset"       : vars.offset,
+    "onlyData"     : "true"
+}]]]></http:query-params>
+                    </http:request>
+                    <flow-ref name="oracle-gunzip-subflow" doc:name="Descomprimir gzip" doc:id="sapi-vsum-abs-gz-001" />
+                    <set-variable variableName="absencesResponse" value="#[vars.oracleBody]" doc:name="absencesResponse" doc:id="sapi-vsum-abs-gz-002" />
+                </route>
+                <route>
+                    <try doc:name="Try Worker Category" doc:id="sapi-oracle-vsum-try-category-001">
+                        <http:request doc:name="Request Worker Category" doc:id="sapi-oracle-vsum-http-category-001" config-ref="HTTP_Request_Oracle" path="/hcmRestApi/resources/11.13.18.05/workers" target="oracleMsg" targetValue="#[message]" method="GET">
+                            <http:headers><![CDATA[#[output application/java
+---
+{
+    "Accept-Encoding" : "gzip",
+    "Rest-Framework-version" : "4"
+}]]]></http:headers>
+                            <http:query-params><![CDATA[#[output application/java
+---
+{
+    "q" : "PersonId=" ++ (vars.personId default "0"),
+    "expand" : "workRelationships.assignments",
+    "onlyData" : "true"
+}]]]></http:query-params>
+                        </http:request>
+                        <flow-ref name="oracle-gunzip-subflow" doc:name="Descomprimir gzip" doc:id="sapi-vsum-wrk-gz-001" />
+                        <set-variable variableName="workerResponse" value="#[vars.oracleBody]" doc:name="workerResponse" doc:id="sapi-vsum-wrk-gz-002" />
+                        <error-handler>
+                            <on-error-continue type="ANY" logException="false" doc:name="Sin categoria" doc:id="sapi-oracle-vsum-category-degrade-001">
+                                <logger level="WARN" doc:name="Log Worker Category Error" doc:id="sapi-oracle-vsum-category-log-001" message='#["WARN | " ++ flow.name ++ " | No se pudo obtener WorkerCategory | personId=" ++ (vars.personId default "") ++ " | " ++ (error.description default "")]' />
+                                <set-variable variableName="workerResponse" value='#[output application/java --- {"items": []}]' doc:name="workerResponse vacio" doc:id="sapi-oracle-vsum-category-empty-001"/>
+                            </on-error-continue>
+                        </error-handler>
+                    </try>
+                </route>
+            </scatter-gather>
+            
+            <error-handler>
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                    <set-variable variableName="oracleRawStream"      value="#[error.errorMessage.payload]" doc:name="Save Oracle Error Stream" />
+                    <set-variable variableName="oracleHttpStatus"     value="#[error.errorType.identifier]" doc:name="Save Oracle HTTP Status" />
+                    <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save Oracle Error Description" />
+                    <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#[error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <logger level="ERROR" doc:name="Oracle Connectivity Error" message='#["ORACLE CONNECTIVITY ERROR | " ++ flow.name ++ " | " ++ error.description]' />
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to Oracle: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <logger level="ERROR" doc:name="Oracle Timeout Error" message='#["ORACLE TIMEOUT | " ++ flow.name ++ " | " ++ error.description]' />
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Oracle request timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <logger level="INFO" doc:name="LOG Consumo Ausencias (response)" doc:id="sapi-vsum-absresp-log-001"
+            message='#[%dw 2.0
+output application/java
+---
+"ABSENCES API RESPONSE | " ++ flow.name ++ " | personId=" ++ (vars.personId default "") ++ " | items=" ++ (sizeOf((vars.absencesResponse.items default [])) as String) ++ " | body=" ++ write((vars.absencesResponse default {}), "application/json")]' />
+
+        <ee:transform doc:name="Format Vacation Summary Response" doc:id="sapi-transform-vac-summary-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+
+// Búsqueda profunda (..) para encontrar la categoría sin importar la estructura exacta de Oracle
+var posiblesCategorias = (vars.workerResponse..WorkerCategory default []) 
+                         ++ (vars.workerResponse..workerCategory default [])
+                         ++ (vars.workerResponse..WorkerCategoryCode default [])
+
+var categoryCode = (posiblesCategorias filter ((cat) -> !isEmpty(cat)))[0] as String default ""
+var categoryLabel = if (categoryCode == "GCP_TRAB") "Trabajadores" else if (categoryCode == "GCP_DIR") "Directivos" else categoryCode
+
+var rawItems = vars.absencesResponse.items default (if (vars.absencesResponse is Array) vars.absencesResponse else []) default []
+
+// Con Rest-Framework-version 4 el hijo absenceEntryDetails llega como { items: [...] }; se acepta tambien arreglo
+fun entryDetails(item) = ((if (item.absenceEntryDetails is Array) item.absenceEntryDetails
+                           else (item.absenceEntryDetails.items default [])) default [])
+fun detailDuration(d) = if (d.Duration is Number) d.Duration
+                        else if (((d.Duration default "") as String) matches /^\d+(\.\d+)?$/) ((d.Duration as String) as Number)
+                        else 0
+
+var absences = rawItems map (item) -> {
+    "absenceId":            item.personAbsenceEntryId as String,
+    "absenceTypeId":        item.absenceTypeId as String,
+    "absenceType":          item.absenceType default "",
+    "status":               item.absenceDispStatus,
+    "startDate":            item.startDate,
+    "endDate":              item.endDate,
+    "duration":             item.duration,
+    "startTime":            item.startTime default null,
+    "endTime":              item.endTime default null,
+    "comments":             item.comments default "",
+    // Fechas (yyyy-MM-dd) que son medio dia (duracion menor a 1), ordenadas
+    "halfDayDates":         ((entryDetails(item)
+                                filter ((d) -> detailDuration(d) > 0 and detailDuration(d) < 1)
+                                map ((d) -> (d.AbsenceDate default "") as String))
+                                filter ((dt) -> dt != ""))
+                                orderBy ((dt) -> dt),
+    // Todas las fechas (yyyy-MM-dd) que realmente tiene la ausencia, ordenadas. Un periodo
+    // reagendado puede tener huecos (ej. 13 y 18): fechaInicio/fechaFin no bastan para pintarlo.
+    "absenceDates":         ((entryDetails(item)
+                                filter ((d) -> detailDuration(d) > 0)
+                                map ((d) -> (d.AbsenceDate default "") as String))
+                                filter ((dt) -> dt != ""))
+                                distinctBy ((dt) -> dt)
+                                orderBy ((dt) -> dt)
+}
+---
+{
+    "employeeCategoryCode": categoryCode,
+    "employeeCategory": categoryLabel,
+    "absences": absences
+}
+]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="DEBUG" doc:name="Logger Response" doc:id="sapi-logger-vac-summary-001"
+            message='#["Vacation Summary OK | " ++ flow.name ++ " | category=" ++ (payload.employeeCategoryCode default "")]' />
+    </flow>
+
+</mule>

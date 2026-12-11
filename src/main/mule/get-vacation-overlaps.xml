@@ -1,0 +1,170 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        SAPI - GET /api/v1/vacations/overlaps?personId=X&managerId=Y
+        Consulta Oracle BI Publisher (SOAP) para obtener los empalmes de ausencias
+        de un colaborador con otros empleados del mismo equipo (mismo manager).
+
+        Reporte BIP: /Custom/Integraciones_OCloud/Ausencias/Obtener-Empalmes_REP.xdo
+        Parámetros BIP:
+          - p_person_id  → personId del colaborador cuyo summary se consulta
+          - p_manager_id → personId del manager (o personIdGerente para sustitutos)
+
+        Respuesta: lista de empalmes por idu_folio (PER_ABSENCE_ENTRY_ID)
+        Usado por: BAPI get-vacation-summary cuando role=MANAGER o role=SUBSTITUTE
+
+        NOTA: Este flow es invocado por el APIKit router en sapi-oracle.xml.
+              Las variables personId y managerId ya vienen seteadas desde el router.
+    -->
+    <flow name="get-vacation-overlaps-flow" doc:id="sapi-get-vacation-overlaps-001">
+
+        <logger level="INFO" doc:name="Logger Inicio"
+            message='#["Executing | " ++ flow.name ++ " | personId=" ++ (vars.personId default "") ++ " | managerId=" ++ (vars.managerId default "")]' />
+
+        <set-variable variableName="startDate" value="#[(now() as DateTime)]"
+            doc:name="Set startDate" doc:id="sapi-var-overlaps-start-001" />
+
+        <!-- Construir SOAP envelope para BI Publisher runReport -->
+        <ee:transform doc:name="Build SOAP Request" doc:id="sapi-overlaps-build-soap-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/xml writeDeclaration=true
+ns soapenv http://schemas.xmlsoap.org/soap/envelope/
+ns pub http://xmlns.oracle.com/oxp/service/PublicReportService
+
+var reportPath = p('bip.report.overlaps.path') default "/Custom/Integraciones_OCloud/Ausencias/Saber-Empalmes/Obtener-Empalmes_REP.xdo"
+
+var reportParams = [
+    {n: "p_person_id",  v: vars.personId},
+    {n: "p_manager_id", v: vars.managerId}
+]
+---
+{
+    soapenv#Envelope: {
+        soapenv#Header: null,
+        soapenv#Body: {
+            pub#runReport: {
+                pub#reportRequest: {
+                    pub#attributeFormat: "xml",
+                    pub#parameterNameValues: {
+                        (reportParams map (item) -> pub#item: {
+                            pub#name: item.n,
+                            pub#values: { pub#item: item.v }
+                        })
+                    },
+                    pub#reportAbsolutePath: reportPath
+                },
+                pub#userID: p('bip.user') default '',
+                pub#password: p('bip.password') default ''
+            }
+        }
+    }
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <!-- Llamar a BI Publisher SOAP -->
+        <try doc:name="Try BI Publisher Overlaps" doc:id="sapi-try-overlaps-bip-001">
+            <http:request
+                method="POST"
+                doc:name="POST BI Publisher SOAP"
+                doc:id="sapi-oracle-overlaps-bip-001"
+                config-ref="HTTP_Request_Oracle"
+                path="/xmlpserver/services/PublicReportService"
+                target="bipResponse">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Content-Type" : "text/xml;charset=UTF-8",
+    "SOAPAction"   : ""
+}]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                    <!-- Descompresión + log + response centralizados en handler global de sapi-oracle-main.
+                         BIP devuelve SOAP sin gzip; el on-error-continue del decompress global guarda el raw como String. -->
+                    <set-variable variableName="oracleRawStream"      value="#[error.errorMessage.payload]" doc:name="Save BIP Error Stream"/>
+                    <set-variable variableName="oracleHttpStatus"     value="#[error.errorType.identifier]" doc:name="Save BIP HTTP Status"/>
+                    <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save BIP Error Description"/>
+                    <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#[error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to BI Publisher: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['BI Publisher request timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <!-- Parsear respuesta SOAP: extraer reportBytes base64 → decodificar → XML → JSON -->
+        <ee:transform doc:name="Parse BIP Overlaps Response" doc:id="sapi-overlaps-parse-bip-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+import fromBase64 from dw::core::Binaries
+ns soap http://schemas.xmlsoap.org/soap/envelope/
+ns pub http://xmlns.oracle.com/oxp/service/PublicReportService
+
+// Extraer reportBytes del SOAP response
+var reportBytesRaw = vars.bipResponse.soap#Envelope.soap#Body
+    .pub#runReportResponse.pub#runReportReturn.pub#reportBytes as String default ""
+
+// Decodificar base64 → XML del reporte
+var reportXml = if (reportBytesRaw != "")
+    read(fromBase64(reportBytesRaw), "application/xml")
+    else {ROWSET: {}}
+
+// Filas del XML de BI Publisher
+var rows = reportXml.ROWSET.*ROW default []
+var rowList = if (rows is Array) rows else if (rows == null) [] else [rows]
+var validRows = rowList filter ($.IDU_FOLIO != null)
+
+// Mapear cada fila a objeto de empalme
+var empalmes = validRows map (row) -> {
+    iduFolio:      row.IDU_FOLIO as String default "",
+    idAbsence:     row.ID_ABSENCE as String default "",
+    startDate:     row.START_DATE as String default "",
+    endDate:       row.END_DATE   as String default "",
+    startTime:     row.START_TIME as String default "",
+    endTime:       row.END_TIME   as String default "",
+    personIdMarca: row.PERSON_ID_MARCA as String default "",
+    nomEmpmarca:   row.NOM_EMPMARCA as String default "",
+    numEmpmarca:   row.NUM_EMPMARCA as String default "",
+    statusMarca:   row.STATUS_MARCA as String default "",
+    iduFolioMarca: row.IDU_FOLIO_MARCA as String default ""
+}
+---
+{
+    data: {
+        response: empalmes
+    },
+    meta: {
+        status: "SUCCESS",
+        count: sizeOf(empalmes),
+        time_elapsed: ((now() as DateTime) - vars.startDate) as Number {unit: "milliseconds"} as String ++ "ms",
+        id_transaction: "vacaciones_v1_" ++ (correlationId as String default "")
+    }
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+        <remove-variable variableName="bipResponse" doc:name="Liberar sobre SOAP" doc:id="sapi-overlaps-free-soap-001" />
+        <remove-variable variableName="bipMessage" doc:name="Liberar respuesta BIP" doc:id="sapi-overlaps-free-msg-001" />
+
+        <logger level="INFO" doc:name="Logger Response"
+            message='#[%dw 2.0
+output application/java
+---
+"Overlaps Response | personId=" ++ (vars.personId default "") ++ " | managerId=" ++ (vars.managerId default "") ++ " | empalmes=" ++ (sizeOf(payload.data.response default []) as String)]' />
+
+    </flow>
+
+</mule>

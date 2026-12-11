@@ -1,0 +1,153 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        SAPI - Catálogos para los combos de Reportes (Fase 2):
+          GET /api/v1/catalog/legal-employers  → Oracle legalEmployersLov (LegislationCode='MX')
+          GET /api/v1/catalog/directions       → Oracle organizations (ClassificationCode=HCM_DIVISION)
+          GET /api/v1/catalog/departments      → Oracle organizations (ClassificationCode=DEPARTMENT)
+
+        Respuesta normalizada: [{ "id": "300000002909032", "name": "COPPEL SA DE CV" }]
+        ordenada por nombre y sin duplicados. El "id" es el OrganizationId que recibe el
+        reporte BIP de 18 columnas en P_EMPRESA / P_DIRECCION / P_DEPARTAMENTO.
+
+        companyId / directionId se aceptan (RAML) para la cascada Empresa → Dirección →
+        Departamento, pero las APIs de Oracle no exponen la relación padre: por ahora se
+        devuelve el catálogo completo (ver plan, Paso 2).
+    -->
+
+    <flow name="get-catalog-legal-employers-flow" doc:id="sapi-catalog-legal-employers-001">
+        <set-variable variableName="catalogName" value="legal-employers" doc:name="Set catalogName" doc:id="sapi-catalog-le-name-001" />
+        <set-variable variableName="catalogPath" value="${oracle.catalog.legalEmployers.path}" doc:name="Set catalogPath" doc:id="sapi-catalog-le-path-001" />
+        <set-variable variableName="catalogQuery" doc:name="Set catalogQuery" doc:id="sapi-catalog-le-query-001"
+            value="#[{ q: &quot;LegislationCode='MX'&quot;, fields: 'OrganizationId,Name' }]" />
+        <flow-ref name="fetch-oracle-catalog-subflow" doc:name="Fetch Catalog" doc:id="sapi-catalog-le-fetch-001" />
+    </flow>
+
+    <flow name="get-catalog-directions-flow" doc:id="sapi-catalog-directions-001">
+        <set-variable variableName="catalogName" value="directions" doc:name="Set catalogName" doc:id="sapi-catalog-dir-name-001" />
+        <set-variable variableName="catalogPath" value="${oracle.catalog.directions.path}" doc:name="Set catalogPath" doc:id="sapi-catalog-dir-path-001" />
+        <set-variable variableName="catalogQuery" doc:name="Set catalogQuery" doc:id="sapi-catalog-dir-query-001"
+            value="#[{ q: &quot;ClassificationCode='HCM_DIVISION'&quot;, fields: 'OrganizationId,Name,ClassificationCode' }]" />
+        <flow-ref name="fetch-oracle-catalog-subflow" doc:name="Fetch Catalog" doc:id="sapi-catalog-dir-fetch-001" />
+    </flow>
+
+    <flow name="get-catalog-departments-flow" doc:id="sapi-catalog-departments-001">
+        <set-variable variableName="catalogName" value="departments" doc:name="Set catalogName" doc:id="sapi-catalog-dep-name-001" />
+        <set-variable variableName="catalogPath" value="${oracle.catalog.departments.path}" doc:name="Set catalogPath" doc:id="sapi-catalog-dep-path-001" />
+        <set-variable variableName="catalogQuery" doc:name="Set catalogQuery" doc:id="sapi-catalog-dep-query-001"
+            value="#[{ q: &quot;ClassificationCode='DEPARTMENT'&quot;, fields: 'OrganizationId,Name,ClassificationCode' }]" />
+        <flow-ref name="fetch-oracle-catalog-subflow" doc:name="Fetch Catalog" doc:id="sapi-catalog-dep-fetch-001" />
+    </flow>
+
+    <!--
+        Recorre las páginas de Oracle (limit/offset + hasMore). Mule no admite sub-flows
+        recursivos, así que se itera sobre un rango fijo de páginas (oracle.catalog.maxPages)
+        y se deja de llamar en cuanto Oracle responde hasMore=false.
+        Entrada: vars.catalogName, vars.catalogPath, vars.catalogQuery
+        Salida : payload = [{ id, name }]
+    -->
+    <sub-flow name="fetch-oracle-catalog-subflow" doc:id="sapi-catalog-fetch-subflow-001">
+        <set-variable variableName="startCatalogFlow" value="#[(now() as DateTime)]" doc:name="Set startCatalogFlow" doc:id="sapi-catalog-start-001" />
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-catalog-log-start-001"
+            message='#["Executing | " ++ flow.name ++ " | catalog=" ++ (vars.catalogName default "") ++ " | path=" ++ (vars.catalogPath default "")]' />
+
+        <flow-ref name="get-hcm-jwt" doc:name="HCM Token" doc:id="sapi-catalog-hcm-token-001" />
+
+        <set-variable variableName="catalogLimit" value="#[p('oracle.catalog.limit') as Number]" doc:name="Set catalogLimit" doc:id="sapi-catalog-limit-001" />
+        <set-variable variableName="catalogItems" value="#[[]]" doc:name="Init catalogItems" doc:id="sapi-catalog-items-init-001" />
+        <set-variable variableName="catalogHasMore" value="#[true]" doc:name="Init catalogHasMore" doc:id="sapi-catalog-hasmore-init-001" />
+
+        <foreach collection="#[(0 to ((p('oracle.catalog.maxPages') as Number) - 1)) as Array]" doc:name="For Each Page" doc:id="sapi-catalog-foreach-001">
+            <choice doc:name="Has More Pages" doc:id="sapi-catalog-choice-001">
+                <when expression="#[vars.catalogHasMore]">
+                    <try doc:name="Try Oracle Call" doc:id="sapi-catalog-try-001">
+                        <http:request method="GET" doc:name="GET Oracle Catalog Page" doc:id="sapi-catalog-request-001"
+                            config-ref="HTTP_Request_Oracle"
+                            path="#[vars.catalogPath]"
+                            target="oracleCatalogPage">
+                            <http:headers><![CDATA[#[output application/java
+---
+{
+    "Rest-Framework-version": "4"
+}]]]></http:headers>
+                            <http:query-params><![CDATA[#[output application/java
+---
+(vars.catalogQuery default {}) ++ {
+    "onlyData"     : "true",
+    "totalResults" : "false",
+    "limit"        : vars.catalogLimit as String,
+    "offset"       : ((payload as Number) * vars.catalogLimit) as String
+}]]]></http:query-params>
+                        </http:request>
+                        <error-handler>
+                            <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                                <!-- Descompresión gzip + log + response centralizados en handler global de sapi-oracle-main -->
+                                <set-variable variableName="oracleRawStream"        value="#[error.errorMessage.payload]" doc:name="Save Oracle Error Stream" />
+                                <set-variable variableName="oracleHttpStatus"       value="#[error.errorType.identifier]" doc:name="Save Oracle HTTP Status" />
+                                <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save Oracle Error Description" />
+                                <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#[error.description]" />
+                            </on-error-propagate>
+                            <on-error-propagate type="HTTP:CONNECTIVITY">
+                                <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to Oracle: ' ++ error.description]" />
+                            </on-error-propagate>
+                            <on-error-propagate type="HTTP:TIMEOUT">
+                                <raise-error type="APP:TIMEOUT_ERROR" description="#['Oracle request timed out: ' ++ error.description]" />
+                            </on-error-propagate>
+                        </error-handler>
+                    </try>
+                    <ee:transform doc:name="Accumulate Page" doc:id="sapi-catalog-accumulate-001">
+                        <ee:variables>
+                            <ee:set-variable variableName="catalogItems"><![CDATA[%dw 2.0
+output application/java
+---
+(vars.catalogItems default []) ++ (if (vars.oracleCatalogPage is Object) (vars.oracleCatalogPage.items default []) else [])]]></ee:set-variable>
+                            <ee:set-variable variableName="catalogHasMore"><![CDATA[%dw 2.0
+output application/java
+---
+(vars.oracleCatalogPage is Object) and ((vars.oracleCatalogPage.hasMore default false) as Boolean)]]></ee:set-variable>
+                        </ee:variables>
+                    </ee:transform>
+                </when>
+            </choice>
+        </foreach>
+
+        <choice doc:name="Truncated" doc:id="sapi-catalog-truncated-choice-001">
+            <when expression="#[vars.catalogHasMore]">
+                <logger level="WARN" doc:name="Logger Truncated" doc:id="sapi-catalog-truncated-log-001"
+                    message='#["CATALOG WARN | " ++ (vars.catalogName default "") ++ " | se alcanzó oracle.catalog.maxPages y Oracle aún reporta hasMore=true; subir el tope"]' />
+            </when>
+        </choice>
+
+        <ee:transform doc:name="Format Catalog Response" doc:id="sapi-catalog-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+((vars.catalogItems default [])
+    filter ((item) -> item.OrganizationId != null)
+    map ((item) -> {
+        "id"   : item.OrganizationId as String,
+        "name" : trim((item.Name default "") as String)
+    })
+    distinctBy $.id)
+    orderBy $.name]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="LOG Timing Catalog" doc:id="sapi-catalog-timing-001"
+            message='#[%dw 2.0
+output application/java
+var totalMs = ((now() as DateTime) - vars.startCatalogFlow) as Number {unit: "milliseconds"}
+---
+"[TIMING] " ++ flow.name ++ " | catalog=" ++ (vars.catalogName default "") ++ " | items=" ++ (sizeOf(payload default []) as String) ++ " | total_sapi_oracle_catalog=" ++ totalMs as String ++ "ms"]' />
+    </sub-flow>
+
+</mule>

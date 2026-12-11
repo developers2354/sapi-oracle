@@ -1,0 +1,525 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:munit="http://www.mulesoft.org/schema/mule/munit"
+      xmlns:munit-tools="http://www.mulesoft.org/schema/mule/munit-tools"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/munit http://www.mulesoft.org/schema/mule/munit/current/mule-munit.xsd
+        http://www.mulesoft.org/schema/mule/munit-tools http://www.mulesoft.org/schema/mule/munit-tools/current/mule-munit-tools.xsd
+        http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <munit:config name="patch-vacation-update-test-config"/>
+
+    <munit:test name="employee-pending-vacation-update-succeeds-test"
+                description="EMPLOYEE puede actualizar una ausencia propia que continúa pendiente.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="flow-ref">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="name" whereValue="#[&quot;get-hcm-jwt&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-get-header-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/vnd.oracle.adf.resourceitem+json" value='#[output application/json --- {
+                        personId: 300000000000101,
+                        absenceStatusCd: "SUBMITTED",
+                        absenceDispStatus: "AWAITING",
+                        comments: "Comentario anterior",
+                        absenceEntryDetails: {
+                            items: [{
+                                PersonAbsenceEntryDetailId: 300004891774777,
+                                PersonAbsenceEntryId: 300004891774776,
+                                AbsenceDate: "2026-09-22",
+                                Duration: 1,
+                                StartTime: "08:00",
+                                EndTime: "18:00"
+                            }],
+                            count: 1,
+                            hasMore: false
+                        }
+                    }]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-batch-http-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/json" value='#[{}]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-notif-success-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/json" value='#[{}]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Employee Pending Update">
+                <munit:payload mediaType="application/json" value='#[output application/json --- {
+                    absenceId: "300004891774776",
+                    personId: "300000000000101",
+                    comments: "Cambio de fechas",
+                    dates: [{ date: "2026-09-22", duration: 1, tipo: "c", turno: "Completo" }]
+                }]' />
+            </munit:set-event>
+            <flow-ref name="patch-vacation-update-flow"/>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[payload.data.status]" is="#[MunitTools::equalTo('SUCCESS')]"/>
+            <munit-tools:assert-that expression="#[payload.data.agregadas]" is="#[MunitTools::equalTo(0)]"/>
+            <munit-tools:verify-call processor="http:request" times="1">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-batch-http-001&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+            <munit-tools:verify-call processor="http:request" times="0">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-shared-get-absence-details-001&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="employee-approved-status-vacation-update-conflicts-test"
+                description="approvalStatusCd=APPROVED bloquea aunque absenceDispStatus todavía indique AWAITING."
+                expectedErrorType="APP:CONFLICT">
+        <munit:behavior>
+            <munit-tools:mock-when processor="flow-ref">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="name" whereValue="#[&quot;get-hcm-jwt&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-get-header-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/vnd.oracle.adf.resourceitem+json" value='#[output application/json --- {
+                        personId: 300000000000101,
+                        absenceStatusCd: "SUBMITTED",
+                        approvalStatusCd: "APPROVED",
+                        absenceDispStatus: "AWAITING",
+                        ApprovalDatetime: "2026-08-19T00:10:19.046+00:00"
+                    }]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Employee Authorized Update">
+                <munit:payload mediaType="application/json" value='#[output application/json --- {
+                    absenceId: "300004891774776",
+                    personId: "300000000000101",
+                    comments: "Intento no permitido",
+                    dates: [{ date: "2026-09-22", duration: 1 }]
+                }]' />
+            </munit:set-event>
+            <flow-ref name="patch-vacation-update-flow"/>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:verify-call processor="http:request" times="0">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-shared-get-absence-details-001&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+            <munit-tools:verify-call processor="http:request" times="0">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-batch-http-001&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="vacation-update-owner-mismatch-is-forbidden-test"
+                description="Ningún rol puede actualizar una ausencia que pertenece a otro personId."
+                expectedErrorType="APP:FORBIDDEN">
+        <munit:behavior>
+            <munit-tools:mock-when processor="flow-ref">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="name" whereValue="#[&quot;get-hcm-jwt&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-get-header-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/json" value='#[output application/json --- {
+                        personId: 300000099999999,
+                        absenceStatusCd: "SUBMITTED",
+                        absenceDispStatus: "AWAITING"
+                    }]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Foreign Vacation Update">
+                <munit:payload mediaType="application/json" value='#[output application/json --- {
+                    absenceId: "300004891774776",
+                    personId: "300000000000101",
+                    comments: "Intento no permitido",
+                    dates: [{ date: "2026-09-22", duration: 1 }]
+                }]' />
+            </munit:set-event>
+            <flow-ref name="patch-vacation-update-flow"/>
+        </munit:execution>
+    </munit:test>
+
+    <munit:test name="manager-update-skips-intermediate-notification-test"
+                description="MANAGER puede actualizar una solicitud pendiente y no genera VACACION_ACTUALIZADA.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="flow-ref">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="name" whereValue="#[&quot;get-hcm-jwt&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-get-header-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/vnd.oracle.adf.resourceitem+json" value='#[output application/json --- {
+                        personId: 300000000000101,
+                        absenceStatusCd: "SUBMITTED",
+                        absenceDispStatus: "AWAITING",
+                        comments: "Cambio pendiente",
+                        absenceEntryDetails: { items: [], count: 0, hasMore: false }
+                    }]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-batch-http-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/json" value='#[{}]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Manager Update">
+                <munit:payload mediaType="application/json" value='#[output application/json --- {
+                    absenceId: "300004891774776",
+                    personId: "300000000000101",
+                    comments: "Cambio pendiente",
+                    createdBy: "MANAGER",
+                    managerId: "300000000000102",
+                    managerName: "Nombre del gerente",
+                    dates: [{ date: "2026-09-22", duration: 1, tipo: "c" }]
+                }]' />
+            </munit:set-event>
+            <flow-ref name="patch-vacation-update-flow"/>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[payload.data.status]" is="#[MunitTools::equalTo('SUCCESS')]"/>
+            <munit-tools:verify-call processor="http:request" times="0">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-notif-success-001&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="manager-authorized-vacation-update-succeeds-test"
+                description="MANAGER puede modificar una ausencia APPROVED/SCHEDULED para que BAPI vuelva a autorizarla.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="flow-ref">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="name" whereValue="#[&quot;get-hcm-jwt&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-get-header-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/vnd.oracle.adf.resourceitem+json" value='#[output application/json --- {
+                        personId: 300000000000101,
+                        absenceStatusCd: "SUBMITTED",
+                        approvalStatusCd: "APPROVED",
+                        absenceDispStatus: "SCHEDULED",
+                        ApprovalDatetime: "2026-08-19T00:10:19.046+00:00",
+                        comments: "Ya autorizada",
+                        absenceEntryDetails: { items: [], count: 0, hasMore: false }
+                    }]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-batch-http-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/json" value='#[{}]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Manager Authorized Update">
+                <munit:payload mediaType="application/json" value='#[output application/json --- {
+                    absenceId: "300004891774776",
+                    personId: "300000000000101",
+                    comments: "Cambio autorizado por gerente",
+                    createdBy: "MANAGER",
+                    managerId: "300000000000102",
+                    managerName: "Nombre del gerente",
+                    dates: [{ date: "2026-09-22", duration: 1, tipo: "c" }]
+                }]' />
+            </munit:set-event>
+            <flow-ref name="patch-vacation-update-flow"/>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[payload.data.status]" is="#[MunitTools::equalTo('SUCCESS')]"/>
+            <munit-tools:verify-call processor="http:request" times="0">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-shared-get-absence-details-001&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+            <munit-tools:verify-call processor="http:request" times="1">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-batch-http-001&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+            <munit-tools:verify-call processor="http:request" times="0">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-notif-success-001&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="manager-non-editable-statuses-conflict-test"
+                description="MANAGER no puede modificar ausencias rechazadas, canceladas, completadas ni con estatus desconocido.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="flow-ref">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="name" whereValue="#[&quot;get-hcm-jwt&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-get-header-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/vnd.oracle.adf.resourceitem+json" value='#[output application/json --- {
+                        personId: 300000000000101,
+                        absenceStatusCd: "SUBMITTED",
+                        approvalStatusCd: vars.managerStatusCase.approvalStatus,
+                        absenceDispStatus: vars.managerStatusCase.displayStatus,
+                        comments: "No editable"
+                    }]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Manager Non Editable Status Cases">
+                <munit:payload mediaType="application/java" value='#[[
+                    { displayStatus: "REJECTED", approvalStatus: "REJECTED" },
+                    { displayStatus: "CANCELED", approvalStatus: "CANCELED" },
+                    { displayStatus: "COMPLETED", approvalStatus: "APPROVED" },
+                    { displayStatus: null, approvalStatus: null }
+                ]]' />
+            </munit:set-event>
+            <foreach doc:name="Validate Every Non Editable Manager Status">
+                <set-variable variableName="managerStatusCase" value="#[payload]" doc:name="Set Manager Status Case"/>
+                <set-payload value='#[output application/json --- {
+                    absenceId: "300004891774776",
+                    personId: "300000000000101",
+                    comments: "Intento no permitido",
+                    createdBy: "MANAGER",
+                    managerId: "300000000000102",
+                    managerName: "Nombre del gerente",
+                    dates: [{ date: "2026-09-22", duration: 1, tipo: "c" }]
+                }]' doc:name="Set Manager Update"/>
+                <try doc:name="Expect Conflict">
+                    <flow-ref name="patch-vacation-update-flow"/>
+                    <raise-error type="APP:EXPECTED_CONFLICT" description="El estatus no editable fue aceptado incorrectamente."/>
+                    <error-handler>
+                        <on-error-continue type="APP:CONFLICT"/>
+                    </error-handler>
+                </try>
+            </foreach>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:verify-call processor="http:request" times="4">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-get-header-001&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+            <munit-tools:verify-call processor="http:request" times="0">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-shared-get-absence-details-001&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+            <munit-tools:verify-call processor="http:request" times="0">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-batch-http-001&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="employee-no-op-skips-batch-and-notification-test"
+                description="Si comentario y días no cambian, no se escribe en Oracle ni se notifica.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="flow-ref">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="name" whereValue="#[&quot;get-hcm-jwt&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-get-header-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/vnd.oracle.adf.resourceitem+json" value='#[output application/json --- {
+                        personId: 300000000000101,
+                        absenceStatusCd: "SUBMITTED",
+                        absenceDispStatus: "AWAITING",
+                        comments: "Sin cambios",
+                        absenceEntryDetails: {
+                            items: [{
+                                PersonAbsenceEntryDetailId: 300004891774777,
+                                PersonAbsenceEntryId: 300004891774776,
+                                AbsenceDate: "2026-09-22",
+                                Duration: 1,
+                                StartTime: "08:00",
+                                EndTime: "18:00"
+                            }],
+                            count: 1,
+                            hasMore: false
+                        }
+                    }]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set No-op Employee Update">
+                <munit:payload mediaType="application/json" value='#[output application/json --- {
+                    absenceId: "300004891774776",
+                    personId: "300000000000101",
+                    comments: "Sin cambios",
+                    dates: [{ date: "2026-09-22", duration: 1, tipo: "c", turno: "Completo" }]
+                }]' />
+            </munit:set-event>
+            <flow-ref name="patch-vacation-update-flow"/>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[payload.data.status]" is="#[MunitTools::equalTo('SUCCESS')]"/>
+            <munit-tools:assert-that expression="#[payload.data.agregadas]" is="#[MunitTools::equalTo(0)]"/>
+            <munit-tools:assert-that expression="#[payload.data.eliminadas]" is="#[MunitTools::equalTo(0)]"/>
+            <munit-tools:assert-that expression="#[payload.data.actualizadas]" is="#[MunitTools::equalTo(0)]"/>
+            <munit-tools:verify-call processor="http:request" times="0">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-batch-http-001&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+            <munit-tools:verify-call processor="http:request" times="0">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-notif-success-001&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="expanded-details-has-more-fetches-complete-page-test"
+                description="Solo consulta el endpoint hijo cuando la colección expandida está incompleta.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="flow-ref">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="name" whereValue="#[&quot;get-hcm-jwt&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-get-header-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/vnd.oracle.adf.resourceitem+json" value='#[output application/json --- {
+                        personId: 300000000000101,
+                        absenceStatusCd: "SUBMITTED",
+                        absenceDispStatus: "AWAITING",
+                        comments: "Dos días",
+                        absenceEntryDetails: {
+                            items: [{
+                                PersonAbsenceEntryDetailId: 300004891774777,
+                                PersonAbsenceEntryId: 300004891774776,
+                                AbsenceDate: "2026-09-22",
+                                Duration: 1,
+                                StartTime: "08:00",
+                                EndTime: "18:00"
+                            }],
+                            count: 1,
+                            hasMore: true
+                        }
+                    }]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-shared-get-absence-details-001&quot;]"/>
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/vnd.oracle.adf.resourceitem+json" value='#[output application/json --- {
+                        items: [
+                            {
+                                PersonAbsenceEntryDetailId: 300004891774777,
+                                PersonAbsenceEntryId: 300004891774776,
+                                AbsenceDate: "2026-09-22",
+                                Duration: 1,
+                                StartTime: "08:00",
+                                EndTime: "18:00"
+                            },
+                            {
+                                PersonAbsenceEntryDetailId: 300004891774778,
+                                PersonAbsenceEntryId: 300004891774776,
+                                AbsenceDate: "2026-09-23",
+                                Duration: 0.5,
+                                StartTime: "08:00",
+                                EndTime: "13:00"
+                            }
+                        ],
+                        count: 2,
+                        hasMore: false
+                    }]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Complete Child Employee Update">
+                <munit:payload mediaType="application/json" value='#[output application/json --- {
+                    absenceId: "300004891774776",
+                    personId: "300000000000101",
+                    comments: "Dos días",
+                    dates: [
+                        { date: "2026-09-22", duration: 1, tipo: "c", turno: "Completo" },
+                        { date: "2026-09-23", duration: 0.5, tipo: "m", turno: "Matutino" }
+                    ]
+                }]' />
+            </munit:set-event>
+            <flow-ref name="patch-vacation-update-flow"/>
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[payload.data.status]" is="#[MunitTools::equalTo('SUCCESS')]"/>
+            <munit-tools:verify-call processor="http:request" times="1">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-shared-get-absence-details-001&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+            <munit-tools:verify-call processor="http:request" times="0">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-patch-batch-http-001&quot;]"/>
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+        </munit:validation>
+    </munit:test>
+
+</mule>

@@ -1,0 +1,180 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:compression="http://www.mulesoft.org/schema/mule/compression" 
+      xmlns:http="http://www.mulesoft.org/schema/mule/http" 
+      xmlns="http://www.mulesoft.org/schema/mule/core" 
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" 
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" 
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" 
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd 
+      http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd 
+      http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd 
+      http://www.mulesoft.org/schema/mule/compression http://www.mulesoft.org/schema/mule/compression/current/mule-compression.xsd">
+
+    <flow name="post-vacation-balance-add-flow">
+
+        <!-- Sin listener: enrutado por APIKit → post:\vacations\balance\add:application\json:sapi-oracle-config -->
+
+        <!-- PersonNumber y WorkTermsNumber para HDL: se toman de Oracle a partir del personId (indexado),
+             no de lo que manda el cliente. El número que muestra el portal es el worker_number (en altas
+             HCM no coincide con el PersonNumber) y un assignmentId en lugar del AssignmentNumber deja el
+             ajuste fuera de la relación laboral: HDL cargaría en la persona equivocada o no sumaría. -->
+        <choice doc:name="¿personId válido?" doc:id="sapi-balance-pid-val-001">
+            <when expression="#[!(((payload.personId default '') as String) matches /^[0-9]{1,20}$/)]">
+                <raise-error type="APP:BAD_REQUEST" description="personId es requerido y numérico." doc:name="Raise Bad personId" doc:id="sapi-balance-pid-400-001" />
+            </when>
+        </choice>
+        <flow-ref doc:name="HCM Token" doc:id="3752a0be-9875-47c6-8693-dadda17ffe4a" name="get-hcm-jwt" />
+        <http:request method="GET" config-ref="HTTP_Request_Oracle" target="hdlPerson"
+            path="/hcmRestApi/resources/11.13.18.05/employmentInfo"
+            doc:name="GET PersonNumber y AssignmentNumber por personId" doc:id="sapi-balance-pnum-001">
+            <http:headers><![CDATA[#[output application/java --- { "Rest-Framework-version": "4" }]]]></http:headers>
+            <http:query-params><![CDATA[#[output application/java --- { q: "PersonId=" ++ (payload.personId as String), fields: "PersonId,PersonNumber,AssignmentNumber", onlyData: "true", limit: "1" }]]]></http:query-params>
+        </http:request>
+        <choice doc:name="¿Colaborador encontrado?" doc:id="sapi-balance-pnum-found-001">
+            <when expression="#[isEmpty(vars.hdlPerson.items default []) or isEmpty(vars.hdlPerson.items[0].AssignmentNumber default '')]">
+                <raise-error type="APP:BAD_REQUEST" description="No se encontró al colaborador en Oracle HCM." doc:name="Raise Not Found" doc:id="sapi-balance-pnum-400-001" />
+            </when>
+        </choice>
+        <set-payload value="#[output application/json --- (payload - 'personNumber' - 'assignmentNumber') ++ { personNumber: vars.hdlPerson.items[0].PersonNumber as String, assignmentNumber: vars.hdlPerson.items[0].AssignmentNumber as String }]" doc:name="personNumber y assignmentNumber de Oracle" doc:id="sapi-balance-pnum-set-001" />
+
+        <!-- Seguridad: los campos se escriben tal cual en el .dat de HDL (separador | y una línea por
+             registro). Se valida estrictamente ANTES de armarlo para impedir inyección de columnas o
+             registros (|, CR, LF) y valores fuera de rango. -->
+        <ee:transform doc:name="Validate HDL Input" doc:id="sapi-balance-validate-001">
+            <ee:variables>
+                <ee:set-variable variableName="hdlInvalid"><![CDATA[%dw 2.0
+output application/java
+var personNumber     = (payload.personNumber default "") as String
+var assignmentNumber = (payload.assignmentNumber default "") as String
+var planName         = (payload.planName default "") as String
+var valueText        = (payload.value default "") as String
+var valueNum         = if (valueText matches /^[0-9]{1,3}(\.[0-9]{1,2})?$/) (valueText as Number) else -1
+---
+if (!(personNumber matches /^[0-9A-Za-z]{1,30}$/))            "personNumber inválido."
+else if (!(assignmentNumber matches /^[0-9A-Za-z\-]{1,40}$/)) "assignmentNumber inválido."
+else if (!(planName matches /^[0-9A-Za-zÁÉÍÓÚáéíóúÑñ ._\-]{1,120}$/)) "planName inválido."
+else if (valueNum <= 0 or valueNum > 365)                    "value debe ser un número de días mayor a 0 y hasta 365."
+else null]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+        <choice doc:name="¿Entrada válida?" doc:id="sapi-balance-validate-choice-001">
+            <when expression="#[vars.hdlInvalid != null]">
+                <raise-error type="APP:BAD_REQUEST" description="#[vars.hdlInvalid]" doc:name="Raise Bad Request" doc:id="sapi-balance-validate-400-001" />
+            </when>
+        </choice>
+
+        <logger level="INFO" message="Ajuste solicitado para PersonNumber: #[payload.personNumber] con valor: #[payload.value]" />
+
+        <ee:transform doc:name="Build .DAT String" doc:id="cd779223-a5da-47aa-8865-4c67dbc97b45">
+            <ee:variables>
+                <ee:set-variable variableName="vDatContent"><![CDATA[%dw 2.0
+output text/plain
+var procdDate = now() as String {format: "yyyy/MM/dd"}
+var planTerm = now() as String {format: "yyyy"}
+var workTermsNumber = (if (payload.assignmentNumber != null) (
+    if (payload.assignmentNumber startsWith "ET") 
+        payload.assignmentNumber 
+    else 
+        payload.assignmentNumber replace /^E/ with "ET"
+) else "") as String
+
+---
+"METADATA|PersonAccrualDetail|PersonNumber|PlanName|WorkTermsNumber|AccrualType|ProcdDate|Value|AdjustmentReason|PlanTerm\n" 
+++ "MERGE|PersonAccrualDetail|" 
+++ (payload.personNumber default "") ++ "|"
+++ (payload.planName default "") ++ "|"
+++ (workTermsNumber default "") ++ "|"
+++ "ADJOTH" ++ "|"
+++ procdDate ++ "|"
+++ (payload.value default "0") ++ "|"
+++ "CP" ++ "|"
+++ planTerm]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger" doc:id="b51175d4-bb63-4eee-a0a8-65a56e04d85a" message="Layout Adjust Balance -&gt; #[vars.vDatContent]" />
+		<compression:archive doc:name="Archive DAT into ZIP" doc:id="5b1f3b5d-d73a-478d-8306-ba5e98198891">
+            <compression:entries><![CDATA[#[{
+	"PersonAccrualDetail.dat": vars.vDatContent
+}]]]></compression:entries>
+            <compression:archiver>
+                <compression:zip-archiver />
+            </compression:archiver>
+        </compression:archive>
+		<ee:transform doc:name="Upload Request">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+import * from dw::core::Binaries
+---
+{
+    "content": toBase64(payload as Binary),
+    "fileName": "PersonAccrualDetail_" ++ (now() as String {format: "yyyyMMddHHmmss"}) ++ ".zip"
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger" message="Uploading to Oracle HCM..." />
+
+		<try doc:name="Try Oracle Upload" doc:id="eca0de0d-1223-47f1-a6ad-25ba82010961" >
+            <http:request method="POST" doc:name="Upload to Oracle HCM" config-ref="HTTP_Request_Oracle" path="/hcmRestApi/resources/11.13.18.05/dataLoadDataSets/action/uploadFile">
+                <http:headers ><![CDATA[#[output application/java
+---
+{
+    "Rest-Framework-version" : "4",
+    "Content-Type" : "application/vnd.oracle.adf.action+json"
+}]]]></http:headers>
+            </http:request>
+            
+            <logger level="INFO" doc:name="Logger" message="File uploaded. ContentId: #[payload.result.ContentId]" />
+
+            <http:request method="POST" doc:name="Initiate Data Load" config-ref="HTTP_Request_Oracle" path="/hcmRestApi/resources/11.13.18.05/dataLoaderDataSets/action/initiateDataLoad">
+                <http:body><![CDATA[#[output application/json
+---
+{
+    "contentId": payload.result.ContentId,
+    "fileAction": "IMPORT_AND_LOAD",
+    "dataSetName": "VacationBalance_" ++ (now() as String {format: "yyyyMMddHHmmss"}),
+    "deleteSourceFileFlag": "Y"
+}]]]></http:body>
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Rest-Framework-version" : "4",
+    "Content-Type" : "application/vnd.oracle.adf.action+json"
+}]]]></http:headers>
+            </http:request>
+                <error-handler>
+            <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                <!-- Descompresión gzip + log + response centralizados en handler global de sapi-oracle-main -->
+                <set-variable variableName="oracleRawStream"      value="#[error.errorMessage.payload]" doc:name="Save Oracle Error Stream"/>
+                <set-variable variableName="oracleHttpStatus"     value="#[error.errorType.identifier]" doc:name="Save Oracle HTTP Status"/>
+                <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save Oracle Error Description"/>
+                <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#[error.description]"/>
+            </on-error-propagate>
+            <on-error-propagate type="HTTP:CONNECTIVITY">
+                <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to Oracle: ' ++ error.description]"/>
+            </on-error-propagate>
+            <on-error-propagate type="HTTP:TIMEOUT">
+                <raise-error type="APP:TIMEOUT_ERROR" description="#['Oracle request timed out: ' ++ error.description]"/>
+            </on-error-propagate>
+        </error-handler>
+    </try>
+        <!-- RequestId de la carga HDL: con él se busca el resultado en Importar y cargar datos -->
+        <set-variable variableName="hdlRequestId" value="#[output application/java --- ((if (payload.result is Object) payload.result.RequestId else payload.result) default '') as String]" doc:name="RequestId de la carga" doc:id="sapi-balance-reqid-001" />
+        <logger level="INFO" doc:name="Logger" doc:id="sapi-balance-reqid-log-001" message="#['Carga HDL iniciada. RequestId: ' ++ vars.hdlRequestId]" />
+        <ee:transform doc:name="Format Response">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "status": "200",
+    "message": "Solicitud de ajuste enviada a Oracle",
+    "requestId": vars.hdlRequestId
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+		<logger level="INFO" doc:name="Logger" message="Response -&gt; #[payload]" />
+    </flow>
+</mule>

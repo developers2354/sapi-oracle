@@ -1,0 +1,189 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "SAPI Oracle v2",
+    "version": "v1",
+    "description": "SPEC COMPANION (documentacion). El runtime de APIKit usa sapi-oracle-v2.raml. Este OAS documenta los mismos endpoints (Oracle HCM REST + BIP) y NO se cablea al router."
+  },
+  "servers": [
+    { "url": "http://localhost:8093/api/v1", "description": "Ejecución local" },
+    { "url": "https://{host}/api/v1", "description": "Ambiente desplegado", "variables": { "host": { "default": "sapi-oracle.example" } } }
+  ],
+  "tags": [ { "name": "Vacations" }, { "name": "Employee" }, { "name": "Team" }, { "name": "Workers" } ],
+  "paths": {
+    "/employee/{workerNumber}": {
+      "get": { "operationId": "getEmployeeInfo", "tags": ["Employee"], "parameters": [ { "name": "workerNumber", "in": "path", "required": true, "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object" } } } } } }
+    },
+    "/employee/{personId}/vacations/summary": {
+      "get": { "operationId": "getVacationSummary", "tags": ["Vacations"], "parameters": [ { "name": "personId", "in": "path", "required": true, "schema": { "type": "string" } }, { "name": "role", "in": "query", "description": "EMPLOYEE | MANAGER | SUBSTITUTE (MANAGER/SUBSTITUTE filtra a AWAITING/SCHEDULED/INPROGRESS)", "schema": { "type": "string", "enum": ["EMPLOYEE", "MANAGER", "SUBSTITUTE"], "default": "EMPLOYEE" } }, { "name": "month", "in": "query", "schema": { "type": "integer" } }, { "name": "year", "in": "query", "schema": { "type": "integer" } }, { "name": "limit", "in": "query", "schema": { "type": "string" } }, { "name": "offset", "in": "query", "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "array", "items": { "type": "object" } } } } } } }
+    },
+    "/employee/departments": {
+      "get": { "operationId": "getDepartments", "tags": ["Employee"], "parameters": [ { "name": "personId", "in": "query", "schema": { "type": "string" } }, { "name": "assignmentId", "in": "query", "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "array", "items": { "type": "object" } } } } } } }
+    },
+    "/employee/direct-reports": {
+      "get": { "operationId": "getDirectReports", "tags": ["Employee"], "parameters": [ { "name": "personId", "in": "query", "schema": { "type": "string" } }, { "name": "assignmentId", "in": "query", "schema": { "type": "string" } }, { "name": "limit", "in": "query", "schema": { "type": "string" } }, { "name": "offset", "in": "query", "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "array", "items": { "type": "object" } } } } } } }
+    },
+    "/team/data": {
+      "get": { "operationId": "getTeamData", "tags": ["Team"], "parameters": [ { "name": "managerId", "in": "query", "schema": { "type": "string" } }, { "name": "limit", "in": "query", "schema": { "type": "string" } }, { "name": "offset", "in": "query", "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object" } } } } } }
+    },
+    "/team/employee/photo": {
+      "get": { "operationId": "getTeamEmployeePhoto", "tags": ["Team"], "parameters": [ { "name": "personId", "in": "query", "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object" } } } } } }
+    },
+    "/workers/search": {
+      "get": { "operationId": "searchWorkers", "tags": ["Workers"], "parameters": [ { "name": "personId", "in": "query", "required": true, "schema": { "type": "string" } }, { "name": "assignmentId", "in": "query", "required": true, "schema": { "type": "string" } }, { "name": "personNumber", "in": "query", "schema": { "type": "string" } }, { "name": "displayName", "in": "query", "schema": { "type": "string" } }, { "name": "departmentId", "in": "query", "schema": { "type": "string" } }, { "name": "limit", "in": "query", "schema": { "type": "string" } }, { "name": "offset", "in": "query", "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object" } } } } } }
+    },
+    "/vacations/details": {
+      "get": {
+        "operationId": "getVacationDetails",
+        "tags": ["Vacations"],
+        "description": "Devuelve la cabecera de la ausencia y days con el desglose individual por fecha y turno.",
+        "parameters": [
+          { "name": "absenceId", "in": "query", "required": true, "schema": { "type": "string" } },
+          { "name": "personId", "in": "query", "schema": { "type": "string" } },
+          { "name": "limit", "in": "query", "description": "Cantidad máxima de elementos en el arreglo days", "schema": { "type": "integer", "minimum": 1, "default": 60 } },
+          { "name": "offset", "in": "query", "description": "Desplazamiento dentro del arreglo days ordenado", "schema": { "type": "integer", "minimum": 0, "default": 0 } }
+        ],
+        "responses": {
+          "200": {
+            "description": "Detalle con días individuales",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "des_comentario": { "type": "string" },
+                      "fec_fin": { "type": "string" },
+                      "fec_ini": { "type": "string" },
+                      "num_dias": { "type": "string" },
+                      "days": {
+                        "type": "array",
+                        "items": { "$ref": "#/components/schemas/VacationDay" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/vacations/overlaps": {
+      "get": { "operationId": "getVacationOverlaps", "tags": ["Vacations"], "parameters": [ { "name": "personId", "in": "query", "schema": { "type": "string" } }, { "name": "managerId", "in": "query", "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object" } } } } } }
+    },
+    "/vacations/schedule": {
+      "get": { "operationId": "getVacationSchedule", "tags": ["Vacations"], "parameters": [ { "name": "personId", "in": "query", "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "array", "items": { "type": "object" } } } } } } }
+    },
+    "/vacations/types": {
+      "get": { "operationId": "getVacationTypes", "tags": ["Vacations"], "parameters": [ { "name": "personId", "in": "query", "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "array", "items": { "type": "object" } } } } } } }
+    },
+    "/vacations": {
+      "post": { "operationId": "postVacation", "tags": ["Vacations"], "summary": "Crear ausencia y devolver personAbsenceEntryId como absenceId", "description": "La creación espera a Oracle. Si createdBy=MANAGER omite la notificación pendiente porque BAPI iniciará la autoaprobación.", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["personId", "assignmentId", "legalEntityId", "absenceTypeId", "dates"], "properties": { "personId": { "type": "string" }, "assignmentId": { "type": "string" }, "legalEntityId": { "type": "string" }, "absenceTypeId": { "type": "string" }, "comments": { "type": "string" }, "managerId": { "type": "string" }, "managerName": { "type": "string" }, "employeeName": { "type": "string" }, "createdBy": { "type": "string", "enum": ["EMPLOYEE", "MANAGER"], "default": "EMPLOYEE" }, "dates": { "type": "array", "items": { "type": "object" } } } } } } }, "responses": { "200": { "description": "Resultado con data.absenceId", "content": { "application/json": { "schema": { "type": "object" } } } } } },
+      "patch": { "operationId": "patchVacation", "tags": ["Vacations"], "summary": "Actualizar días con validación de rol y estatus", "description": "Antes del batch verifica que la ausencia pertenezca al personId. EMPLOYEE solo puede modificar AWAITING; MANAGER también puede modificar APPROVED/SCHEDULED. Los estados rechazados, cancelados, completados o desconocidos se rechazan. MANAGER omite la notificación intermedia para que BAPI inicie APPROVE.", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["absenceId", "personId", "comments", "dates"], "properties": { "absenceId": { "type": "string" }, "personId": { "type": "string", "description": "PersonId del empleado dueño de la ausencia." }, "comments": { "type": "string", "description": "Obligatorio. Se persiste en Oracle HCM (campo comments de la ausencia)." }, "createdBy": { "type": "string", "enum": ["EMPLOYEE", "MANAGER"], "default": "EMPLOYEE", "description": "EMPLOYEE solo modifica pendientes; MANAGER también puede modificar APPROVED/SCHEDULED." }, "managerId": { "type": "string", "description": "Obligatorio cuando createdBy=MANAGER." }, "managerName": { "type": "string", "description": "Obligatorio cuando createdBy=MANAGER." }, "dates": { "type": "array", "items": { "type": "object" } } } } } } }, "responses": { "200": { "description": "Actualización ejecutada", "content": { "application/json": { "schema": { "type": "object" } } } }, "400": { "description": "Datos inválidos" }, "403": { "description": "La ausencia no pertenece al empleado" }, "409": { "description": "El estado de la ausencia no es editable para el rol recibido" } } }
+    },
+    "/vacations/action": {
+      "patch": { "operationId": "patchVacationAction", "tags": ["Vacations"], "summary": "APPROVE|REJECT (fire & forget)", "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/VacationActionRequest" } } } }, "responses": { "200": { "description": "ACCEPTED con jobId", "content": { "application/json": { "schema": { "type": "object" } } } }, "400": { "$ref": "#/components/responses/BadRequest" }, "404": { "$ref": "#/components/responses/NotFound" }, "502": { "$ref": "#/components/responses/OracleError" }, "503": { "$ref": "#/components/responses/ServiceUnavailable" }, "504": { "$ref": "#/components/responses/GatewayTimeout" } } }
+    },
+    "/vacations/balance": {
+      "post": { "operationId": "postVacationBalance", "tags": ["Vacations"], "summary": "loadProjectedBalance por tipo", "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BalanceRequest" } } } }, "responses": { "200": { "description": "Balance proyectado", "content": { "application/json": { "schema": { "type": "object", "properties": { "days": { "type": "number" } } } } } }, "400": { "$ref": "#/components/responses/BadRequest" }, "502": { "$ref": "#/components/responses/OracleError" }, "503": { "$ref": "#/components/responses/ServiceUnavailable" }, "504": { "$ref": "#/components/responses/GatewayTimeout" } } }
+    },
+    "/vacations/balance/add": {
+      "post": { "operationId": "postVacationBalanceAdd", "tags": ["Vacations"], "summary": "Agregar días mediante HDL", "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BalanceAddRequest" } } } }, "responses": { "200": { "description": "Carga aceptada", "content": { "application/json": { "schema": { "type": "object" } } } }, "400": { "$ref": "#/components/responses/BadRequest" }, "502": { "$ref": "#/components/responses/OracleError" }, "503": { "$ref": "#/components/responses/ServiceUnavailable" }, "504": { "$ref": "#/components/responses/GatewayTimeout" } } }
+    },
+    "/vacations/cancel": {
+      "post": { "operationId": "cancelVacation", "tags": ["Vacations"], "summary": "Cancelar (síncrono, objeto unico o array batch) - Oracle Batch API", "description": "Síncrono (sin jobs): espera el batch y responde el resultado real (SUCCESS + canceladas) o el error real de Oracle. personId OBLIGATORIO.", "requestBody": { "required": true, "content": { "application/json": { "schema": { "description": "Objeto unico { personId, absenceId, des_comentario } o array para batch. personId OBLIGATORIO." }, "example": [ { "personId": "300000000000101", "absenceId": "300004870918664", "des_comentario": "No hay permisos" } ] } } }, "responses": { "200": { "description": "Cancelación ejecutada (SUCCESS + canceladas)", "content": { "application/json": { "schema": { "type": "object" } } } } } }
+    },
+    "/vacations/{absenceId}": {
+      "delete": { "operationId": "deleteVacation", "tags": ["Vacations"], "parameters": [ { "name": "absenceId", "in": "path", "required": true, "schema": { "type": "string" } } ], "responses": { "200": { "description": "OK", "content": { "application/json": { "schema": { "type": "object" } } } } } }
+    }
+  },
+  "components": {
+    "responses": {
+      "BadRequest": { "description": "Solicitud inválida", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "NotFound": { "description": "Recurso Oracle no encontrado", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "Conflict": { "description": "Estado de ausencia no editable", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "OracleError": { "description": "Oracle rechazó la operación; puede incluir oracleStatus/oracleResponse", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "ServiceUnavailable": { "description": "Oracle o SAPI dependiente no disponible", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+      "GatewayTimeout": { "description": "Timeout Oracle/SAPI", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+    },
+    "schemas": {
+      "VacationDay": {
+        "type": "object",
+        "required": ["PersonAbsenceEntryDetailId", "PersonAbsenceEntryId", "AbsenceDate", "AbsenceDatetime", "AbsenceEndDatetime", "Duration", "StartTime", "EndTime", "type"],
+        "properties": {
+          "PersonAbsenceEntryDetailId": { "type": "integer", "format": "int64", "nullable": true },
+          "PersonAbsenceEntryId": { "type": "integer", "format": "int64", "nullable": true },
+          "AbsenceDate": { "type": "string", "format": "date", "nullable": true },
+          "AbsenceDatetime": { "type": "string", "format": "date-time", "nullable": true },
+          "AbsenceEndDatetime": { "type": "string", "format": "date-time", "nullable": true },
+          "Duration": { "type": "number", "nullable": true },
+          "StartTime": { "type": "string", "nullable": true },
+          "EndTime": { "type": "string", "nullable": true },
+          "type": { "type": "string", "enum": ["Completo", "Matutino", "Vespertino"] }
+        }
+      },
+      "DateItem": {
+        "type": "object",
+        "required": ["date", "duration"],
+        "properties": {
+          "date": { "type": "string", "format": "date" },
+          "duration": { "type": "number", "enum": [0.5, 1] },
+          "tipo": { "type": "string", "enum": ["c", "m", "v"] },
+          "turno": { "type": "string", "enum": ["Completo", "Matutino", "Vespertino"] }
+        }
+      },
+      "VacationActionRequest": {
+        "type": "object",
+        "required": ["absenceId", "action"],
+        "properties": {
+          "absenceId": { "type": "string" },
+          "personId": { "type": "string" },
+          "employeePersonId": { "type": "string" },
+          "action": { "type": "string", "enum": ["APPROVE", "REJECT"] },
+          "comments": { "type": "string" },
+          "autorizo": { "type": "string" }
+        }
+      },
+      "BalanceRequest": {
+        "type": "object",
+        "required": ["personId", "assignmentId", "legalEntityId", "absenceTypeId"],
+        "properties": {
+          "personId": { "type": "string" },
+          "assignmentId": { "type": "string" },
+          "legalEntityId": { "type": "string" },
+          "absenceTypeId": { "type": "string" }
+        }
+      },
+      "BalanceAddRequest": {
+        "type": "object",
+        "required": ["personNumber", "assignmentNumber", "planName", "value"],
+        "properties": {
+          "personNumber": { "type": "string" },
+          "assignmentNumber": { "type": "string" },
+          "planName": { "type": "string" },
+          "value": { "oneOf": [ { "type": "number" }, { "type": "string" } ] }
+        }
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "traceId": { "type": "string", "nullable": true },
+              "oracleStatus": { "oneOf": [ { "type": "integer" }, { "type": "string" } ], "nullable": true },
+              "oracleResponse": { "nullable": true },
+              "id": { "type": "string" },
+              "code": { "type": "integer" },
+              "title": { "type": "string" },
+              "message": { "type": "string" },
+              "description": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        SAPI - GET /api/v1/team/employee/photo?personId=X
+        Lazy load de foto de perfil desde BI Publisher.
+        Se llama independiente del listado de equipo para evitar que la foto
+        ralentice la carga principal (get-team-data).
+        Respuesta: { personId, photo: "<base64>" }
+    -->
+    <flow name="get-team-employee-photo-flow" doc:id="sapi-get-team-emp-photo-001">
+
+        <!-- Sin listener: enrutado por APIKit → get:\team\employee\photo:sapi-oracle-config -->
+
+        <logger level="INFO" doc:name="Logger Inicio"
+            message='#["Executing | " ++ flow.name ++ " | personId=" ++ (attributes.queryParams.personId default "")]' />
+
+        <set-variable variableName="personId"
+            value="#[attributes.queryParams.personId default '']"
+            doc:name="Set personId" doc:id="sapi-var-photo-pid-001" />
+
+        <flow-ref doc:name="HCM Token" name="get-hcm-jwt" />
+
+        <try doc:name="Try Person Images" doc:id="sapi-try-photo-personimages-001">
+            <http:request
+                method="GET"
+                doc:name="GET Person Images"
+                doc:id="sapi-oracle-photo-personimages-001"
+                config-ref="HTTP_Request_Oracle"
+                path="/hcmRestApi/resources/11.13.18.05/personImages"
+                target="personImagesResponse">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Rest-Framework-version" : "4"
+}]]]></http:headers>
+                <http:query-params><![CDATA[#[output application/java
+---
+{
+    "fields" : "PhotoId,Photo",
+    "finder" : "findData;PersonId=" ++ (vars.personId default "0") ++ ",BusinessProcess=ChangePhoto"
+}]]]></http:query-params>
+            </http:request>
+            <error-handler>
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                    <!-- Descompresión gzip + log + response centralizados en handler global de sapi-oracle-main -->
+                    <set-variable variableName="oracleRawStream"      value="#[error.errorMessage.payload]" doc:name="Save Oracle Error Stream"/>
+                    <set-variable variableName="oracleHttpStatus"     value="#[error.errorType.identifier]" doc:name="Save Oracle HTTP Status"/>
+                    <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save Oracle Error Description"/>
+                    <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#[error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to Oracle personImages: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Oracle personImages request timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Map Person Images Response" doc:id="sapi-td-parse-photo-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var photosList = vars.personImagesResponse.items default []
+---
+{
+    personId: vars.personId,
+    photo: (photosList.Photo)[0] as String default ""
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Response"
+            message='#["Photo Response | personId=" ++ (payload.personId default "")]' />
+
+    </flow>
+
+</mule>

@@ -1,0 +1,155 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        SAPI Oracle - GET /vacations/schedule
+        Retorna los periodos de ausencia de un colaborador desde Oracle Cloud HCM.
+        Llamado por el BAPI en el scatter-gather del vacation summary.
+        Paginado: el llamador debe pasar limit y offset como vars antes de hacer flow-ref.
+
+        OPTIMIZACIÓN v2:
+        - Timings [TIMING] agregados para medir:
+            1. Tiempo de get-hcm-jwt (obtención del token OAuth)
+            2. Tiempo de la llamada REST a Oracle HCM /absences
+            3. Tiempo del DataWeave transform (format response)
+            4. Tiempo total del flujo
+        - limit default reducido de 500 → 100 para evitar payloads innecesariamente grandes.
+          El colaborador típico tiene 5-20 periodos. Ajustar según necesidad.
+    -->
+    <flow name="get-vacation-schedule-flow">
+
+        <set-variable variableName="startScheduleFlow" value="#[(now() as DateTime)]"
+            doc:name="Set startScheduleFlow" doc:id="sapi-var-sched-start-001" />
+
+        <logger level="INFO" doc:name="Logger Inicio"
+            message='#["Executing | " ++ flow.name ++ " | personId=" ++ (vars.personId default "") ++ " | limit=" ++ (vars.limit default "100") ++ " | offset=" ++ (vars.offset default "0")]' />
+
+        <set-variable variableName="limit"  value="#[vars.limit  default '100']"
+            doc:name="Set limit"  doc:id="sapi-var-sched-limit-001" />
+        <set-variable variableName="offset" value="#[vars.offset default '0']"
+            doc:name="Set offset" doc:id="sapi-var-sched-offset-001" />
+        <set-variable variableName="role" value="#[vars.role default 'EMPLOYEE']"
+            doc:name="Set role" doc:id="sapi-var-sched-role-001" />
+
+        <!-- Query a Oracle HCM: siempre trae TODAS las ausencias por personId.
+             El filtro por rol se aplica en get-vacation-summary, no aquí. -->
+        <set-variable variableName="oracleQuery" value='#["personId=" ++ (vars.personId default "")]'
+            doc:name="Build Oracle Query" doc:id="sapi-var-sched-oracle-query-001" />
+
+        <!-- Tiempo inicio token JWT -->
+        <set-variable variableName="startJwt" value="#[(now() as DateTime)]"
+            doc:name="Set startJwt" doc:id="sapi-var-sched-start-jwt-001" />
+
+        <flow-ref doc:name="HCM Token" doc:id="1cc7f205-c25b-41fa-bab0-dd060d16f704" name="get-hcm-jwt" />
+
+        <logger level="INFO" doc:name="LOG Tiempo JWT"
+            doc:id="sapi-log-sched-jwt-time-001"
+            message='#[%dw 2.0
+output application/java
+var ms = ((now() as DateTime) - vars.startJwt) as Number {unit: "milliseconds"}
+---
+"[TIMING] " ++ flow.name ++ " | get-hcm-jwt (token OAuth) | personId=" ++ vars.personId ++ " | tiempo=" ++ ms as String ++ "ms"]' />
+
+        <!-- Tiempo inicio llamada Oracle HCM -->
+        <set-variable variableName="startOracleCall" value="#[(now() as DateTime)]"
+            doc:name="Set startOracleCall" doc:id="sapi-var-sched-start-oracle-001" />
+
+        <try doc:name="Try Oracle Call" doc:id="sapi-try-sched-001">
+            <http:request method="GET" doc:name="GET Absences"
+                config-ref="HTTP_Request_Oracle"
+                path="/hcmRestApi/resources/11.13.18.05/absences"
+                target="oracleMsg" targetValue="#[message]">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Accept-Encoding" : "gzip",
+    "Rest-Framework-version" : "4"
+}]]]></http:headers>
+                <http:query-params><![CDATA[#[output application/java
+---
+{
+    "q"            : vars.oracleQuery,
+    "fields"       : "personAbsenceEntryId,absenceTypeId,absenceType,absenceDispStatus,startDate,endDate,duration,startTime,endTime,comments",
+    "limit"        : vars.limit,
+    "offset"       : vars.offset,
+    "onlyData"     : "true"
+}]]]></http:query-params>
+            </http:request>
+            <flow-ref name="oracle-gunzip-subflow" doc:name="Descomprimir gzip" doc:id="sapi-sched-gz-001" />
+            <set-payload value="#[vars.oracleBody]" doc:name="Respuesta Oracle" doc:id="sapi-sched-gz-002" />
+            <error-handler>
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                    <!-- Descompresión gzip + log + response centralizados en handler global de sapi-oracle-main -->
+                    <set-variable variableName="oracleRawStream"      value="#[error.errorMessage.payload]" doc:name="Save Oracle Error Stream"/>
+                    <set-variable variableName="oracleHttpStatus"     value="#[error.errorType.identifier]" doc:name="Save Oracle HTTP Status"/>
+                    <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save Oracle Error Description"/>
+                    <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#[error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <logger level="ERROR" doc:name="Oracle Connectivity Error"
+                        message='#["ORACLE CONNECTIVITY ERROR | " ++ flow.name ++ " | " ++ error.description]' />
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to Oracle: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <logger level="ERROR" doc:name="Oracle Timeout Error"
+                        message='#["ORACLE TIMEOUT | " ++ flow.name ++ " | " ++ error.description]' />
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Oracle request timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <logger level="INFO" doc:name="LOG Tiempo Oracle HCM"
+            doc:id="sapi-log-sched-oracle-time-001"
+            message='#[%dw 2.0
+output application/java
+var ms = ((now() as DateTime) - vars.startOracleCall) as Number {unit: "milliseconds"}
+var itemCount = if (payload is Object) sizeOf(payload.items default []) as String else "N/A (non-JSON response from Oracle)"
+---
+"[TIMING] " ++ flow.name ++ " | Oracle HCM REST /absences | personId=" ++ (vars.personId default "") ++ " | items=" ++ itemCount ++ " | tiempo=" ++ ms as String ++ "ms"]' />
+
+        <!-- Tiempo inicio DataWeave transform -->
+        <set-variable variableName="startDwTransform" value="#[(now() as DateTime)]"
+            doc:name="Set startDwTransform" doc:id="sapi-var-sched-start-dw-001" />
+
+        <ee:transform doc:name="Format Response">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+(payload.items default []) map (item) -> {
+    "absenceId":     item.personAbsenceEntryId as String,
+    "absenceTypeId": item.absenceTypeId as String,
+    "absenceType":   item.absenceType default "",
+    "status":        item.absenceDispStatus,
+    "startDate":     item.startDate,
+    "endDate":       item.endDate,
+    "duration":      item.duration,
+    "startTime":     item.startTime default null,
+    "endTime":       item.endTime default null,
+    "comments":      item.comments default ""
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <!-- Log tiempos: DataWeave transform + total flujo -->
+        <logger level="INFO" doc:name="LOG Timing Schedule Flow"
+            doc:id="sapi-log-sched-timing-001"
+            message='#[%dw 2.0
+output application/java
+var dwMs    = ((now() as DateTime) - vars.startDwTransform) as Number {unit: "milliseconds"}
+var totalMs = ((now() as DateTime) - vars.startScheduleFlow) as Number {unit: "milliseconds"}
+---
+"[TIMING] " ++ flow.name ++ " | personId=" ++ vars.personId ++ " | periodos=" ++ (sizeOf(payload default []) as String) ++ " | dw_transform=" ++ dwMs as String ++ "ms | total_sapi_oracle=" ++ totalMs as String ++ "ms"]' />
+
+        <logger level="DEBUG" doc:name="Logger Response"
+            message='#["Schedule OK | " ++ flow.name ++ " | personId=" ++ (vars.personId default "") ++ " | periodos=" ++ (sizeOf(payload default []) as String)]' />
+    </flow>
+
+</mule>

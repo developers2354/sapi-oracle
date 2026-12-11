@@ -1,0 +1,357 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:compression="http://www.mulesoft.org/schema/mule/compression" xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/compression http://www.mulesoft.org/schema/mule/compression/current/mule-compression.xsd">
+
+    <!--
+        SAPI Oracle - POST /vacations/cancel  —  SÍNCRONO (sin jobs).
+        =====================================
+        El Batch API de Oracle (operation=update sobre /absences → ORA_WITHDRAWN) se llama y se
+        ESPERA su respuesta: se devuelve el resultado real (éxito) o el error real de Oracle (canónico)
+        al cliente. La notificación de ÉXITO (VACACION_CANCELADA) se manda en async (fire-and-forget);
+        en error NO se notifica (el error va en la respuesta).
+
+        Body (personId OBLIGATORIO):
+          - Objeto único: { "personId": "...", "absenceId": "...", "des_comentario": "..." }
+          - Array (batch): [ { "personId", "absenceId", "des_comentario" }, ... ]
+
+        Flujo:
+          0. Validar personId (si falta en algún item → 400 BAD_REQUEST)
+          1. Construir batch Oracle + get-hcm-jwt
+          2. POST batch a Oracle (until-successful 3x/3s para transitorios) — SÍNCRONO
+          3. SUCCESS → notificar async (VACACION_CANCELADA) + responder 200 con el resultado
+             HTTP 4xx → propagar APP:ORACLE_ERROR_RESPONSE (handler global lo devuelve canónico)
+             TIMEOUT/CONNECTIVITY/500 (agotó reintentos) → propagar (503/504 canónico)
+    -->
+    <flow name="post-vacation-cancel-flow">
+        <logger level="INFO" doc:name="Logger Inicio" message='#["Executing | " ++ flow.name ++ " - Cancel Vacation Request (Fire and Forget)"]' />
+
+        <!-- 0. Normalizar input a lista y validar personId obligatorio -->
+        <set-variable variableName="cancelInput" value="#[payload]" doc:name="Save Cancel Input" doc:id="sapi-cancel-save-input-001" />
+        <set-variable variableName="cancelList"
+            value="#[%dw 2.0
+output application/java
+---
+if (vars.cancelInput is Array) vars.cancelInput else [vars.cancelInput]]"
+            doc:name="Normalize to list" doc:id="sapi-cancel-normalize-001" />
+        <set-variable variableName="missingPersonId"
+            value="#[%dw 2.0
+output application/java
+---
+sizeOf((vars.cancelList default []) filter ((item) -> ((item.personId default '') as String) == '')) > 0]"
+            doc:name="Check missing personId" doc:id="sapi-cancel-check-pid-001" />
+
+        <choice doc:name="personId válido?" doc:id="sapi-cancel-choice-validate-001">
+            <when expression="#[vars.missingPersonId == true or isEmpty(vars.cancelList)]">
+                <!-- 400 BAD_REQUEST: personId obligatorio. Se LANZA el error (no se setea httpStatus
+                     directo) para entrar por el error-handler global y evitar el reset httpStatus=200
+                     que hace sapi-oracle-main después del router en el camino de éxito. -->
+                <logger level="WARN" doc:name="Log 400" message='#[output application/java --- "400 BAD_REQUEST | " ++ flow.name ++ " | falta personId en el body de cancelación"]' />
+                <raise-error type="APP:BAD_REQUEST" description="El campo 'personId' es obligatorio en cada elemento de la cancelación (envía { personId, absenceId, des_comentario } o un array de objetos)." doc:name="Raise 400" doc:id="sapi-cancel-raise-400-001" />
+            </when>
+            <otherwise>
+                <!-- ============ HAPPY PATH (async fire-and-forget) ============ -->
+                <set-variable variableName="startDate" value="#[(now() as DateTime)]" doc:name="Set startDate" doc:id="sapi-cancel-start-001" />
+
+                <!-- Lista de personId distintos a notificar -->
+                <set-variable variableName="notifyPersons"
+                    value="#[%dw 2.0
+output application/java
+---
+(((vars.cancelList default []) map ((item) -> (item.personId default '') as String)) distinctBy ((p) -> p)) filter ((p) -> p != '')]"
+                    doc:name="Build notify persons" doc:id="sapi-cancel-notify-persons-001" />
+
+                <!-- 1. Construir batch Oracle -->
+                <ee:transform doc:name="Build Oracle Batch Cancel Request" doc:id="sapi-cancel-build-001">
+                    <ee:variables>
+                        <ee:set-variable variableName="oracleBatchRequest"><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "parts": (vars.cancelList default []) map (item, idx) -> {
+        "id"        : "part" ++ (idx + 1) as String,
+        "path"      : "/absences/" ++ (item.absenceId default "") as String,
+        "operation" : "update",
+        "payload"   : {
+            "absenceStatusCd": "ORA_WITHDRAWN",
+            "comments"       : (item.des_comentario default "") as String
+        }
+    }
+}]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+
+                <logger level="INFO" doc:name="Oracle Cancel Request Detail"
+                    message='#[output application/java --- "ORACLE CANCEL REQUEST | " ++ flow.name ++ " | parts=" ++ (sizeOf(vars.cancelList default []) as String) ++ " | payload=" ++ write((vars.oracleBatchRequest default {}), "application/json")]' />
+
+                <!-- 2. Token genérico del cache -->
+                <flow-ref doc:name="HCM Token" doc:id="sapi-cancel-token-001" name="get-hcm-jwt" />
+
+                <!--
+                    Capturar fechas, duración, asignación y estado ANTES de cancelar.
+                    Cada item conserva su propio contexto para notificar al jefe/suplentes después del batch.
+                    Si Oracle no permite enriquecer un item, la cancelación continúa y se conserva el canal
+                    PostgreSQL/push anterior hacia el colaborador, sin intentar correo con datos parciales.
+                -->
+                <set-variable variableName="cancelContexts" value="#[[]]" doc:name="Initialize Cancel Contexts" doc:id="sapi-cancel-contexts-init-001" />
+                <foreach collection="#[vars.cancelList default []]" doc:name="Enrich Cancellation Items" doc:id="sapi-cancel-contexts-foreach-001">
+                    <set-variable variableName="currentCancelItem" value="#[payload]" doc:name="Set Current Cancellation" doc:id="sapi-cancel-current-item-001" />
+                    <try doc:name="Try Enrich Cancellation" doc:id="sapi-cancel-enrich-try-001">
+                        <http:request method="GET" config-ref="HTTP_Request_Oracle"
+                            path="#['/hcmRestApi/resources/11.13.18.05/absences/' ++ ((vars.currentCancelItem.absenceId default '0') as String)]"
+                            target="cancelAbsenceHeader" doc:name="GET Absence Before Cancellation" doc:id="sapi-cancel-enrich-header-001">
+                            <http:headers><![CDATA[#[output application/java --- {
+    "Rest-Framework-version": "4",
+    "Accept": "application/json",
+    "Accept-Encoding": "identity"
+}]]]></http:headers>
+                            <http:query-params><![CDATA[#[output application/java --- {
+    fields: "personId,assignmentId,startDate,endDate,duration,approvalStatusCd,absenceDispStatus,comments",
+    onlyData: "true"
+}]]]></http:query-params>
+                        </http:request>
+
+                        <set-variable variableName="emailRecipientPersonId"
+                            value='#[%dw 2.0
+output application/java
+---
+vars.cancelAbsenceHeader.personId default vars.currentCancelItem.personId]'
+                            doc:name="Set Cancellation Employee Contact" doc:id="sapi-cancel-employee-contact-001" />
+                        <flow-ref name="resolve-public-worker-email-contact" doc:name="Resolve Cancellation Employee" doc:id="sapi-cancel-resolve-employee-001" />
+                        <set-variable variableName="cancelEmployeeName"
+                            value="#[vars.emailContact.DisplayName default '']"
+                            doc:name="Set Cancellation Employee Name" doc:id="sapi-cancel-employee-name-001" />
+
+                        <set-variable variableName="managerEmployeePersonId"
+                            value='#[%dw 2.0
+output application/java
+---
+vars.cancelAbsenceHeader.personId default vars.currentCancelItem.personId]'
+                            doc:name="Set Manager Employee" doc:id="sapi-cancel-manager-employee-001" />
+                        <set-variable variableName="managerEmployeeAssignmentId"
+                            value="#[vars.cancelAbsenceHeader.assignmentId default null]"
+                            doc:name="Set Manager Assignment" doc:id="sapi-cancel-manager-assignment-001" />
+                        <flow-ref name="resolve-line-manager-id" doc:name="Resolve Cancellation Manager" doc:id="sapi-cancel-resolve-manager-001" />
+
+                        <set-variable variableName="cancelContexts" doc:name="Append Cancellation Context" doc:id="sapi-cancel-context-append-001" value='#[%dw 2.0
+output application/java
+---
+((vars.cancelContexts default []) as Array) ++ [{
+    enriched: true,
+    absenceId: (vars.currentCancelItem.absenceId default "") as String,
+    employeePersonId: (vars.cancelAbsenceHeader.personId default vars.currentCancelItem.personId default "") as String,
+    employeeName: vars.cancelEmployeeName,
+    managerId: vars.resolvedManagerId default null,
+    startDate: vars.cancelAbsenceHeader.startDate default "",
+    endDate: vars.cancelAbsenceHeader.endDate default vars.cancelAbsenceHeader.startDate default "",
+    totalDays: vars.cancelAbsenceHeader.duration default 0,
+    previousStatus: vars.cancelAbsenceHeader.approvalStatusCd default vars.cancelAbsenceHeader.absenceDispStatus default "",
+    comments: vars.currentCancelItem.des_comentario default vars.cancelAbsenceHeader.comments default null
+}]]' />
+                        <error-handler>
+                            <on-error-continue type="ANY" doc:name="Continue Without Cancellation Context" doc:id="sapi-cancel-enrich-error-001">
+                                <set-variable variableName="cancelContexts" doc:name="Append Fallback Context" doc:id="sapi-cancel-context-fallback-001" value='#[%dw 2.0
+output application/java
+---
+((vars.cancelContexts default []) as Array) ++ [{
+    enriched: false,
+    absenceId: (vars.currentCancelItem.absenceId default "") as String,
+    employeePersonId: (vars.currentCancelItem.personId default "") as String,
+    employeeName: "",
+    managerId: null
+}]]' />
+                                <logger level="WARN" doc:name="Cancellation Context Warning" doc:id="sapi-cancel-enrich-warn-001"
+                                    message="#['NOTIFICATION WARN | no se pudo enriquecer cancelación; se omite correo | absenceId=' ++ ((vars.currentCancelItem.absenceId default '?') as String)]" />
+                            </on-error-continue>
+                        </error-handler>
+                    </try>
+                </foreach>
+
+                <!-- 3. Oracle batch cancel — SÍNCRONO (sin jobs). Mantiene reintentos para transitorios.
+                     En error de Oracle → se propaga (canónico); en éxito → notif async + respuesta real. -->
+                <set-variable variableName="cancelOutcome" value="#[null]" doc:name="Reset outcome" doc:id="sapi-cancel-reset-outcome-001" />
+                    <try doc:name="Try Oracle Batch" doc:id="sapi-cancel-try-oracle-001">
+                        <until-successful maxRetries="3" millisBetweenRetries="3000" doc:name="Retry transitorios (3x/3s)" doc:id="sapi-cancel-retry-001">
+                            <try doc:name="Batch inner" doc:id="sapi-cancel-try-inner-001">
+                                <http:request method="POST" doc:name="Batch Update Absence Oracle" doc:id="sapi-cancel-http-001"
+                                    config-ref="HTTP_Request_Oracle" path="/hcmRestApi/resources/11.13.18.05/"
+                                    target="oracleResponse" responseTimeout="120000">
+                                    <http:body><![CDATA[#[vars.oracleBatchRequest]]]></http:body>
+                                    <http:headers><![CDATA[#[output application/java
+---
+{
+    "Rest-Framework-version" : "4",
+    "Content-Type"           : "application/vnd.oracle.adf.batch+json",
+    "Accept-Encoding"        : "gzip"
+}]]]></http:headers>
+                                </http:request>
+                                <set-variable variableName="cancelOutcome" value="SUCCESS" doc:name="Mark SUCCESS" doc:id="sapi-cancel-mark-success-001" />
+                                <error-handler>
+                                    <!-- HTTP no-transitorio (4xx): capturar SIN propagar → no reintenta -->
+                                    <on-error-continue when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT' and error.errorType.identifier != 'INTERNAL_SERVER_ERROR']"
+                                        doc:name="Capturar HTTP no-transitorio" doc:id="sapi-cancel-capture-http-001">
+                                        <set-variable variableName="cancelOutcome" value="HTTP_ERROR" doc:name="Mark HTTP_ERROR" doc:id="sapi-cancel-mark-httperr-001" />
+                                        <set-variable variableName="oracleHttpStatus" value="#[error.errorType.identifier]" doc:name="Save HTTP status id" doc:id="sapi-cancel-save-statusid-001" />
+                                        <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save Error Description" doc:id="sapi-cancel-save-desc-001"/>
+                                        <!-- Capturar el body CRUDO y descomprimirlo AQUÍ (Oracle lo manda gzip con
+                                             Content-Type json; si se guarda el stream tal cual, cualquier evaluación
+                                             DataWeave posterior intenta parsearlo como JSON y truena con '\u001f').
+                                             oracleRawStream queda como String plano → el handler global lo recupera
+                                             por su fallback "plain body". Mismo patrón que post-vacation-save. -->
+                                        <set-variable variableName="oracleErrBin" value="#[error.errorMessage.payload]" doc:name="Capture Error Binary" doc:id="sapi-cancel-err-bin-001"/>
+                                        <try doc:name="Try Decompress Oracle Error" doc:id="sapi-cancel-try-decomp-001">
+                                            <set-payload value="#[vars.oracleErrBin]" doc:name="Set Raw Error Binary" doc:id="sapi-cancel-set-gzip-001"/>
+                                            <compression:decompress doc:name="Decompress GZip" doc:id="sapi-cancel-decomp-001" target="oracleErrorPayload" targetValue='#[output application/java --- payload as String]'>
+                                                <compression:decompressor>
+                                                    <compression:gzip-decompressor/>
+                                                </compression:decompressor>
+                                            </compression:decompress>
+                                            <error-handler>
+                                                <on-error-continue type="ANY" doc:name="On Decompress Error" doc:id="sapi-cancel-decomp-fb-001">
+                                                    <set-variable variableName="oracleErrorPayload" value="#[%dw 2.0
+import try from dw::Runtime
+output application/java
+---
+(try(() -> vars.oracleErrBin as String).result) default '{}']" doc:name="Fallback plain body" doc:id="sapi-cancel-decomp-plain-001"/>
+                                                </on-error-continue>
+                                            </error-handler>
+                                        </try>
+                                        <set-variable variableName="oracleRawStream" value="#[vars.oracleErrorPayload]" doc:name="Save Oracle Error Stream" doc:id="sapi-cancel-save-stream-001"/>
+                                        <logger level="ERROR" doc:name="Oracle Error Detail" message='#[%dw 2.0
+import friendlyOracleError from dw::OracleErrors
+output application/java
+---
+"ORACLE ERROR | " ++ flow.name
+ ++ " | status=" ++ (vars.oracleHttpStatus default "UNKNOWN")
+ ++ " | motivo=" ++ friendlyOracleError(vars.oracleErrorPayload default "")
+ ++ " | body=" ++ ((vars.oracleErrorPayload default "{}") as String)]'/>
+                                    </on-error-continue>
+                                    <!-- TIMEOUT / CONNECTIVITY / 500: NO se capturan → se propagan → until-successful reintenta -->
+                                </error-handler>
+                            </try>
+                        </until-successful>
+
+                        <!-- Si Oracle rechazó (4xx no-transitorio) → propagar el error real (canónico).
+                             El handler global descomprime vars.oracleRawStream y devuelve el detalle de Oracle. -->
+
+                        <error-handler>
+                            <!-- Transitorios que agotaron los 3 reintentos → propagar (canónico 503/504) -->
+                            <on-error-propagate type="HTTP:TIMEOUT, APP:TIMEOUT_ERROR" doc:name="On Timeout Exhausted" doc:id="sapi-cancel-on-transient-001">
+                                <raise-error type="APP:TIMEOUT_ERROR" description="#['Oracle HCM no respondió a tiempo al cancelar: ' ++ (error.description default '')]"/>
+                            </on-error-propagate>
+                            <on-error-propagate type="HTTP:CONNECTIVITY, HTTP:INTERNAL_SERVER_ERROR, APP:CONNECTIVITY_ERROR" doc:name="On Connectivity Exhausted" doc:id="sapi-cancel-on-conn-001">
+                                <raise-error type="APP:CONNECTIVITY_ERROR" description="#['No fue posible conectar con Oracle HCM al cancelar: ' ++ (error.description default '')]"/>
+                            </on-error-propagate>
+                        </error-handler>
+                    </try>
+
+                <!-- Si Oracle rechazó (4xx no-transitorio capturado en el inner try) → propagar el error
+                     real. El handler global descomprime vars.oracleRawStream y devuelve el detalle canónico. -->
+                <choice doc:name="Oracle rechazó?" doc:id="sapi-cancel-choice-oracle-err-001">
+                    <when expression="#[vars.cancelOutcome == 'HTTP_ERROR']">
+                        <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="Oracle HCM rechazó la cancelación." doc:name="Raise Oracle Error" doc:id="sapi-cancel-raise-oracle-001"/>
+                    </when>
+                </choice>
+
+                <!-- ÉXITO: jefe/suplentes reciben PostgreSQL + push + correo. Todo es fire-and-forget. -->
+                <async doc:name="Async Notify SUCCESS" doc:id="sapi-cancel-notif-async-001">
+                    <foreach collection="#[vars.cancelContexts default []]" doc:name="For Each Cancelled Absence" doc:id="sapi-cancel-foreach-success-001">
+                        <set-variable variableName="currentCancelContext" value="#[payload]" doc:name="Set Current Cancel Context" doc:id="sapi-cancel-current-context-001" />
+                        <choice doc:name="Cancellation Context Enriched?" doc:id="sapi-cancel-context-choice-001">
+                            <when expression="#[vars.currentCancelContext.enriched default false and vars.currentCancelContext.managerId != null]">
+                                <set-variable variableName="notificationManagerId" value="#[vars.currentCancelContext.managerId]" doc:name="Set Cancellation Manager" doc:id="sapi-cancel-notification-manager-001" />
+                                <flow-ref name="resolve-manager-notification-recipients" doc:name="Resolve Cancellation Recipients" doc:id="sapi-cancel-resolve-recipients-001" />
+                                <foreach collection="#[vars.notificationRecipientIds default []]" doc:name="Notify Cancellation Recipients" doc:id="sapi-cancel-notify-recipients-001">
+                                    <set-variable variableName="currentNotificationRecipientId" value="#[payload as String]" doc:name="Set Cancellation Recipient" doc:id="sapi-cancel-current-recipient-001" />
+                                    <try doc:name="Try Notify Cancellation" doc:id="sapi-cancel-try-notif-success-001">
+                                        <http:request method="POST" doc:name="POST Notificacion Cancelacion" doc:id="sapi-cancel-notif-success-001"
+                                            config-ref="HTTP_Request_SAPI_Vacaciones" path="/notifications" target="cancelNotificationResponse">
+                                            <http:body><![CDATA[#[%dw 2.0
+output application/json
+---
+{
+    personId  : vars.currentNotificationRecipientId,
+    tipo      : "VACACION_CANCELADA",
+    titulo    : "Cancelación de solicitud de vacaciones",
+    mensaje   : (if (not isEmpty((vars.currentCancelContext.employeeName default '') as String)) vars.currentCancelContext.employeeName else "Un colaborador") ++ " ha cancelado su solicitud de vacaciones.",
+    absenceId : vars.currentCancelContext.absenceId
+}]]]></http:body>
+                                            <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+                                        </http:request>
+                                        <error-handler>
+                                            <on-error-continue type="ANY">
+                                                <logger level="WARN" message='#["WARN | No se pudo insertar notificación VACACION_CANCELADA | personId=" ++ (vars.currentNotificationRecipientId default "?")]' />
+                                            </on-error-continue>
+                                        </error-handler>
+                                    </try>
+
+                                    <set-variable variableName="emailRecipientPersonId" value="#[vars.currentNotificationRecipientId]" doc:name="Set Cancellation Email Recipient" doc:id="sapi-cancel-email-recipient-001" />
+                                    <set-variable variableName="emailEventType" value="VACATION_CANCELLED" doc:name="Set Cancellation Email Event" doc:id="sapi-cancel-email-event-001" />
+                                    <set-variable variableName="emailAbsenceId" value="#[vars.currentCancelContext.absenceId]" doc:name="Set Cancellation Email Absence" doc:id="sapi-cancel-email-absence-001" />
+                                    <set-variable variableName="emailEventId" value="#['VACATION_CANCELLED-' ++ vars.currentCancelContext.absenceId ++ '-' ++ vars.currentNotificationRecipientId]" doc:name="Set Cancellation Email Event ID" doc:id="sapi-cancel-email-event-id-001" />
+                                    <set-variable variableName="emailVacation" value="#[{
+                                        employeeName: vars.currentCancelContext.employeeName,
+                                        startDate: vars.currentCancelContext.startDate,
+                                        endDate: vars.currentCancelContext.endDate,
+                                        totalDays: vars.currentCancelContext.totalDays,
+                                        comments: vars.currentCancelContext.comments default null,
+                                        previousStatus: vars.currentCancelContext.previousStatus
+                                    }]" doc:name="Build Cancellation Email Vacation" doc:id="sapi-cancel-email-vacation-001" />
+                                    <flow-ref name="dispatch-vacation-email-notification" doc:name="Dispatch Cancellation Email" doc:id="sapi-cancel-dispatch-email-001" />
+                                </foreach>
+                            </when>
+                            <otherwise>
+                                <!-- Compatibilidad: si no se pudieron obtener datos previos, conservar BD/push existente. -->
+                                <try doc:name="Try Fallback Employee Notification" doc:id="sapi-cancel-fallback-notif-try-001">
+                                    <http:request method="POST" doc:name="POST Fallback Cancellation Notification" doc:id="sapi-cancel-fallback-notif-001"
+                                        config-ref="HTTP_Request_SAPI_Vacaciones" path="/notifications" target="cancelFallbackNotificationResponse">
+                                        <http:body><![CDATA[#[output application/json --- {
+    personId: vars.currentCancelContext.employeePersonId,
+    tipo: "VACACION_CANCELADA",
+    titulo: "Vacación cancelada",
+    mensaje: "Tu solicitud de vacaciones fue cancelada correctamente.",
+    absenceId: vars.currentCancelContext.absenceId
+}]]]></http:body>
+                                        <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+                                    </http:request>
+                                    <error-handler>
+                                        <on-error-continue type="ANY">
+                                            <logger level="WARN" message="#['WARN | No se pudo insertar notificación de cancelación de respaldo | personId=' ++ ((vars.currentCancelContext.employeePersonId default '?') as String)]" />
+                                        </on-error-continue>
+                                    </error-handler>
+                                </try>
+                            </otherwise>
+                        </choice>
+                    </foreach>
+                </async>
+
+                <!-- Respuesta SÍNCRONA con el resultado real -->
+                <ee:transform doc:name="Format Success Response" doc:id="sapi-cancel-transform-200-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    data: {
+        status    : "SUCCESS",
+        message   : "Cancelación ejecutada correctamente en Oracle HCM.",
+        canceladas: sizeOf(vars.cancelList default [])
+    },
+    meta: {
+        status        : "SUCCESS",
+        time_elapsed  : (((now() as DateTime) - vars.startDate) as Number {unit: "milliseconds"}) as String ++ "ms",
+        id_transaction: "vacaciones_v1_" ++ (correlationId as String default "")
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="httpStatus"><![CDATA[200]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+
+                <logger level="INFO" doc:name="Log 200 OK"
+                    message='#[output application/java --- "200 OK | " ++ flow.name ++ " | cancelación ejecutada | parts=" ++ (sizeOf(vars.cancelList default [])) as String]' />
+            </otherwise>
+        </choice>
+    </flow>
+</mule>

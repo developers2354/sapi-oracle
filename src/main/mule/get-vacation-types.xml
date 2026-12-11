@@ -1,0 +1,170 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+<flow name="get-vacation-types-flow">
+
+    <set-variable variableName="startTypesFlow" value="#[(now() as DateTime)]"
+        doc:name="Set startTypesFlow" doc:id="sapi-var-types-start-001" />
+
+    <logger level="INFO" message='#["Executing | " ++ flow.name ++ " - Get Vacation Types by Employee | personId=" ++ (vars.personId default "")]' />
+
+    <!-- Tiempo inicio token JWT -->
+    <set-variable variableName="startJwt" value="#[(now() as DateTime)]"
+        doc:name="Set startJwt" doc:id="sapi-var-types-start-jwt-001" />
+
+    <flow-ref doc:name="HCM Token" doc:id="866ee164-67a7-4e95-ae99-08cdf48c1d10" name="get-hcm-jwt" />
+
+    <logger level="INFO" doc:name="LOG Tiempo JWT"
+        doc:id="sapi-log-types-jwt-time-001"
+        message='#[%dw 2.0
+output application/java
+var ms = ((now() as DateTime) - vars.startJwt) as Number {unit: "milliseconds"}
+---
+"[TIMING] " ++ flow.name ++ " | get-hcm-jwt (token OAuth) | personId=" ++ (vars.personId default "") ++ " | tiempo=" ++ ms as String ++ "ms"]' />
+
+    <!-- Tiempo inicio llamada Oracle HCM -->
+    <set-variable variableName="startOracleCall" value="#[(now() as DateTime)]"
+        doc:name="Set startOracleCall" doc:id="sapi-var-types-start-oracle-001" />
+
+        <logger level="INFO" doc:name="LOG Consumo absenceTypesLOV (request)" doc:id="sapi-types-lovreq-log-001"
+            message='#[output application/java --- "ABSENCETYPESLOV API REQUEST | " ++ flow.name ++ " | GET /hcmRestApi/resources/11.13.18.05/absenceTypesLOV | finder=findByWord;PersonId=" ++ (vars.personId default "0")]' />
+
+        <!-- Con saldos (withBalances=true): tipos y planBalances se consultan UNA vez y en paralelo;
+             luego el saldo proyectado de cada tipo en paralelo (reutiliza get-vacation-balance-flow). -->
+        <set-variable variableName="planPersonId" value="#[vars.personId]" doc:name="planPersonId" doc:id="sapi-types-plan-person-001" />
+        <choice doc:name="¿Con saldos?" doc:id="sapi-types-with-bal-choice-001">
+            <when expression="#[vars.withBalances default false]">
+                <scatter-gather doc:name="Tipos + planBalances" doc:id="sapi-types-sg-001">
+                    <route>
+                        <flow-ref name="load-absence-types-lov" doc:name="absenceTypesLOV" doc:id="sapi-types-sg-lov-001" />
+                    </route>
+                    <route>
+                        <flow-ref name="load-plan-balances" doc:name="planBalances" doc:id="sapi-types-sg-pb-001" />
+                    </route>
+                </scatter-gather>
+            </when>
+            <otherwise>
+                <flow-ref name="load-absence-types-lov" doc:name="absenceTypesLOV" doc:id="sapi-types-lov-ref-001" />
+            </otherwise>
+        </choice>
+
+    <logger level="DEBUG" doc:name="LOG Consumo absenceTypesLOV (response)" doc:id="sapi-types-lovresp-log-001"
+        message='#[%dw 2.0
+output application/java
+---
+"ABSENCETYPESLOV API RESPONSE | " ++ flow.name ++ " | personId=" ++ (vars.personId default "") ++ " | items=" ++ (if (vars.oracleResponse is Object) sizeOf(vars.oracleResponse.items default []) as String else "N/A") ++ " | body=" ++ (if (vars.oracleResponse is Object) write(vars.oracleResponse, "application/json") else ((vars.oracleResponse default "") as String))]' />
+
+    <logger level="INFO" doc:name="LOG Tiempo Oracle HCM Types"
+        doc:id="sapi-log-types-oracle-time-001"
+        message='#[%dw 2.0
+output application/java
+var ms = ((now() as DateTime) - vars.startOracleCall) as Number {unit: "milliseconds"}
+var itemCount = if (vars.oracleResponse is Object) sizeOf(vars.oracleResponse.items default []) as String else "N/A (non-JSON response from Oracle)"
+---
+"[TIMING] " ++ flow.name ++ " | Oracle HCM /absenceTypesLOV | personId=" ++ (vars.personId default "") ++ " | items=" ++ itemCount ++ " | tiempo=" ++ ms as String ++ "ms"]' />
+
+    <!-- Tiempo inicio DataWeave transform -->
+    <set-variable variableName="startDwTransform" value="#[(now() as DateTime)]"
+        doc:name="Set startDwTransform" doc:id="sapi-var-types-start-dw-001" />
+
+    <ee:transform doc:name="Format Response" doc:id="d02f0a86-87cb-4296-9804-767c685e9ff0" >
+        <ee:message >
+            <ee:set-payload ><![CDATA[%dw 2.0
+output application/json
+---
+vars.oracleResponse.items map (item) -> {
+    "id": item.AbsenceTypeId as String,
+    "name": item.AbsenceTypeName
+}]]></ee:set-payload>
+        </ee:message>
+    </ee:transform>
+
+    <choice doc:name="¿Con saldos?" doc:id="sapi-types-with-bal-choice-002">
+        <when expression="#[vars.withBalances default false]">
+            <set-variable variableName="typesList" value="#[payload]" doc:name="typesList" doc:id="sapi-types-list-001" />
+            <parallel-foreach doc:name="Saldo por tipo" doc:id="sapi-types-bal-pf-001" collection="#[vars.typesList]" maxConcurrency="8">
+                <set-payload doc:name="Body saldo" doc:id="sapi-types-bal-body-001"
+                    value="#[output application/json --- { personId: vars.personId, assignmentId: vars.assignmentId, legalEntityId: vars.legalEntityId, absenceTypeId: payload.id, absenceTypeName: payload.name default '' }]" />
+                <try doc:name="Try saldo" doc:id="sapi-types-bal-try-001">
+                    <!-- Un fallo momentáneo de Oracle dejaba el saldo del tipo en 0: se reintenta una vez -->
+                    <until-successful maxRetries="1" millisBetweenRetries="500" doc:name="Reintento" doc:id="sapi-types-bal-retry-001">
+                        <flow-ref name="get-vacation-balance-flow" doc:name="Saldo proyectado" doc:id="sapi-types-bal-ref-001" />
+                    </until-successful>
+                    <error-handler>
+                        <on-error-continue type="ANY" doc:name="Saldo 0" doc:id="sapi-types-bal-err-001">
+                            <logger level="WARN" doc:name="WARN saldo" doc:id="sapi-types-bal-warn-001"
+                                message='#[output application/java --- "WARN | saldo falló tras reintento; se regresa 0 | personId=" ++ (vars.personId default "") ++ " | " ++ (error.description default "")]' />
+                            <set-payload value="#[output application/json --- { days: 0 }]" doc:name="days 0" doc:id="sapi-types-bal-zero-001" />
+                        </on-error-continue>
+                    </error-handler>
+                </try>
+            </parallel-foreach>
+            <ee:transform doc:name="Tipos + saldos" doc:id="sapi-types-bal-merge-001">
+                <ee:message>
+                    <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+(vars.typesList default []) map (tipo, idx) -> {
+    "id"              : (tipo.id default "") as String,
+    "name"            : (tipo.name default "") as String,
+    "diasDisponibles" : ((payload[idx].payload.days default 0) as Number),
+    // Último día (yyyy-MM-dd) en que se pueden agendar días de este tipo
+    "fechaLimite"     : payload[idx].payload.fechaLimite default null
+}]]></ee:set-payload>
+                </ee:message>
+            </ee:transform>
+        </when>
+    </choice>
+
+    <!-- Log tiempos: DataWeave + total flujo -->
+    <logger level="INFO" doc:name="LOG Timing Types Flow"
+        doc:id="sapi-log-types-timing-001"
+        message='#[%dw 2.0
+output application/java
+var dwMs    = ((now() as DateTime) - vars.startDwTransform) as Number {unit: "milliseconds"}
+var totalMs = ((now() as DateTime) - vars.startTypesFlow) as Number {unit: "milliseconds"}
+---
+"[TIMING] " ++ flow.name ++ " | personId=" ++ (vars.personId default "") ++ " | tipos=" ++ (sizeOf(payload default []) as String) ++ " | dw_transform=" ++ dwMs as String ++ "ms | total_sapi_oracle_types=" ++ totalMs as String ++ "ms"]' />
+
+		<logger level="INFO" doc:name="Logger" doc:id="08cef573-0424-42b7-a716-349afd14acfe" message="Response -&gt; #[payload]" />
+</flow>
+
+<!-- absenceTypesLOV del colaborador. Entrada: vars.personId → vars.oracleResponse -->
+<sub-flow name="load-absence-types-lov" doc:id="sapi-load-types-lov-001">
+        <try doc:name="Try" doc:id="d447d279-bb60-4ca0-8032-f7b6963fe517" >
+        <http:request method="GET" doc:name="Request Oracle" doc:id="ab6a83a8-bd36-4d3c-9587-6bc5dfe6e535" 
+            config-ref="HTTP_Request_Oracle" 
+            path="/hcmRestApi/resources/11.13.18.05/absenceTypesLOV" 
+            target="oracleResponse">
+            <http:headers><![CDATA[#[output application/java
+---
+{
+    "Rest-Framework-version" : "4",
+    "Content-Type" : "application/vnd.oracle.adf.action+json"
+}]]]></http:headers>
+            <http:query-params ><![CDATA[#[output application/java
+---
+{
+    "finder"   : "findByWord;PersonId=" ++ (vars.personId default "0"),
+    "onlyData" : "true",
+    "fields"   : "AbsenceTypeId,AbsenceTypeName"
+}]]]></http:query-params>
+        </http:request>
+            <error-handler>
+            <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                <!-- Descompresión gzip + log + response centralizados en handler global de sapi-oracle-main -->
+                <set-variable variableName="oracleRawStream"      value="#[error.errorMessage.payload]" doc:name="Save Oracle Error Stream"/>
+                <set-variable variableName="oracleHttpStatus"     value="#[error.errorType.identifier]" doc:name="Save Oracle HTTP Status"/>
+                <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save Oracle Error Description"/>
+                <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#[error.description]"/>
+            </on-error-propagate>
+            <on-error-propagate type="HTTP:CONNECTIVITY">
+                <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to Oracle: ' ++ error.description]"/>
+            </on-error-propagate>
+            <on-error-propagate type="HTTP:TIMEOUT">
+                <raise-error type="APP:TIMEOUT_ERROR" description="#['Oracle request timed out: ' ++ error.description]"/>
+            </on-error-propagate>
+        </error-handler>
+    </try>
+</sub-flow>
+</mule>

@@ -1,0 +1,138 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        SAPI-ORACLE - Relaciones de jerarquía para autorizar (las consume bapi).
+
+          GET /api/v1/security/reports?managerPersonId=M&(targetPersonId=T | targetDepartmentId=D)
+              → { managerPersonId, target, isReport }
+                isReport = el objetivo aparece en allReports (o el departamento en allReportsDepartments)
+                de alguna asignación de M (directos e indirectos).
+          GET /api/v1/security/line-manager?personId=P
+              → { personId, lineManagerPersonId }   (null si Oracle no tiene jefe de línea)
+
+        Cualquier error de Oracle se propaga (bapi falla cerrado).
+    -->
+
+    <!-- ═══ ¿T reporta (directa o indirectamente) a M? ═══ -->
+    <flow name="get-security-reports-flow" doc:id="sapi-sec-reports-flow-001">
+        <set-variable variableName="secManagerId" value="#[trim((attributes.queryParams.managerPersonId default '') as String)]" doc:name="Set managerPersonId" doc:id="sapi-sec-reports-m-001" />
+        <set-variable variableName="secTargetId" value="#[trim((attributes.queryParams.targetPersonId default '') as String)]" doc:name="Set targetPersonId" doc:id="sapi-sec-reports-t-001" />
+        <set-variable variableName="secTargetDept" value="#[trim((attributes.queryParams.targetDepartmentId default '') as String)]" doc:name="Set targetDepartmentId" doc:id="sapi-sec-reports-td-001" />
+        <set-variable variableName="secLookup" doc:name="Consulta" doc:id="sapi-sec-reports-lookup-001"
+            value="#[output application/java --- if (vars.secTargetId matches /^[0-9]{1,20}$/) { child: 'allReports', q: 'PersonId=' ++ vars.secTargetId, field: 'PersonId', target: vars.secTargetId }
+                else if (vars.secTargetDept matches /^[0-9]{1,20}$/) { child: 'allReportsDepartments', q: 'DepartmentId=' ++ vars.secTargetDept, field: 'DepartmentId', target: vars.secTargetDept }
+                else null]" />
+        <choice doc:name="¿IDs válidos?" doc:id="sapi-sec-reports-val-001">
+            <when expression="#[!(vars.secManagerId matches /^[0-9]{1,20}$/) or vars.secLookup == null]">
+                <raise-error type="APP:BAD_REQUEST" description="managerPersonId y un objetivo (targetPersonId o targetDepartmentId) son requeridos." doc:name="Raise Bad Request" doc:id="sapi-sec-reports-400-001" />
+            </when>
+        </choice>
+        <set-variable variableName="secIsReport" value="#[false]" doc:name="isReport = false" doc:id="sapi-sec-reports-init-001" />
+        <flow-ref name="get-hcm-jwt" doc:name="JWT HCM" doc:id="sapi-sec-reports-jwt-001" />
+        <http:request method="GET" config-ref="HTTP_Request_Oracle" target="secManagerAssignments"
+            path="#['/hcmRestApi/resources/11.13.18.05/publicWorkers/' ++ vars.secManagerId ++ '/child/assignments']"
+            doc:name="GET asignaciones del jefe" doc:id="sapi-sec-reports-asg-001">
+            <http:headers><![CDATA[#[output application/java --- { "Rest-Framework-version": "4", "Accept-Encoding": "identity" }]]]></http:headers>
+            <http:query-params><![CDATA[#[output application/java --- { fields: "AssignmentId", onlyData: "true", limit: "10" }]]]></http:query-params>
+        </http:request>
+        <foreach collection="#[(vars.secManagerAssignments.items default []) map ($.AssignmentId as String)]" doc:name="Por asignación" doc:id="sapi-sec-reports-foreach-001">
+            <choice doc:name="¿Aún no encontrado?" doc:id="sapi-sec-reports-pending-001">
+                <when expression="#[!vars.secIsReport]">
+                    <http:request method="GET" config-ref="HTTP_Request_Oracle" target="secReportHit"
+                        path="#['/hcmRestApi/resources/11.13.18.05/publicWorkers/' ++ vars.secManagerId ++ '/child/assignments/' ++ payload ++ '/child/' ++ vars.secLookup.child]"
+                        doc:name="GET allReports?q=PersonId" doc:id="sapi-sec-reports-all-001">
+                        <http:headers><![CDATA[#[output application/java --- { "Rest-Framework-version": "4", "Accept-Encoding": "identity" }]]]></http:headers>
+                        <http:query-params><![CDATA[#[output application/java --- { q: vars.secLookup.q, fields: vars.secLookup.field, onlyData: "true", limit: "1" }]]]></http:query-params>
+                    </http:request>
+                    <set-variable variableName="secIsReport" value="#[!isEmpty(vars.secReportHit.items default [])]" doc:name="isReport" doc:id="sapi-sec-reports-set-001" />
+                </when>
+            </choice>
+        </foreach>
+        <ee:transform doc:name="Response" doc:id="sapi-sec-reports-resp-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ managerPersonId: vars.secManagerId, target: vars.secLookup.target, isReport: vars.secIsReport }]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+        <logger level="INFO" doc:name="Logger" doc:id="sapi-sec-reports-log-001"
+            message='#[output application/java --- "SECURITY | reports | manager=" ++ vars.secManagerId ++ " | " ++ vars.secLookup.child ++ "=" ++ vars.secLookup.target ++ " | isReport=" ++ (vars.secIsReport as String)]' />
+    </flow>
+
+    <!-- ═══ Dueño y estado de una ausencia (lo que bapi necesita para autorizar) ═══ -->
+    <flow name="get-security-absence-flow" doc:id="sapi-sec-abs-flow-001">
+        <set-variable variableName="secAbsenceId" value="#[trim((attributes.queryParams.absenceId default '') as String)]" doc:name="Set absenceId" doc:id="sapi-sec-abs-id-001" />
+        <choice doc:name="¿ID válido?" doc:id="sapi-sec-abs-val-001">
+            <when expression="#[!(vars.secAbsenceId matches /^[0-9]{1,20}$/)]">
+                <raise-error type="APP:BAD_REQUEST" description="absenceId es requerido y numérico." doc:name="Raise Bad Request" doc:id="sapi-sec-abs-400-001" />
+            </when>
+        </choice>
+        <flow-ref name="get-hcm-jwt" doc:name="JWT HCM" doc:id="sapi-sec-abs-jwt-001" />
+        <try doc:name="Try Oracle" doc:id="sapi-sec-abs-try-001">
+            <http:request method="GET" config-ref="HTTP_Request_Oracle" target="secAbsence"
+                path="#['/hcmRestApi/resources/11.13.18.05/absences/' ++ vars.secAbsenceId]"
+                doc:name="GET absence" doc:id="sapi-sec-abs-get-001">
+                <http:headers><![CDATA[#[output application/java --- { "Rest-Framework-version": "4", "Accept-Encoding": "identity" }]]]></http:headers>
+                <http:query-params><![CDATA[#[output application/java --- { fields: "personAbsenceEntryId,personId,absenceDispStatus,approvalStatusCd,absenceStatusCd", onlyData: "true" }]]]></http:query-params>
+            </http:request>
+            <error-handler>
+                <on-error-propagate type="HTTP:NOT_FOUND">
+                    <raise-error type="APP:NOT_FOUND" description="La solicitud de vacaciones no existe." />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+        <ee:transform doc:name="Response" doc:id="sapi-sec-abs-resp-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var a = vars.secAbsence default {}
+---
+{
+    absenceId      : vars.secAbsenceId,
+    personId       : (a.personId default "") as String,
+    dispStatus     : (a.absenceDispStatus default "") as String,
+    approvalStatus : (a.approvalStatusCd default "") as String,
+    absenceStatus  : (a.absenceStatusCd default "") as String
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+    </flow>
+
+    <!-- ═══ Jefe de línea vigente de P ═══ -->
+    <flow name="get-security-line-manager-flow" doc:id="sapi-sec-lm-flow-001">
+        <set-variable variableName="secPersonId" value="#[trim((attributes.queryParams.personId default '') as String)]" doc:name="Set personId" doc:id="sapi-sec-lm-p-001" />
+        <choice doc:name="¿ID válido?" doc:id="sapi-sec-lm-val-001">
+            <when expression="#[!(vars.secPersonId matches /^[0-9]{1,20}$/)]">
+                <raise-error type="APP:BAD_REQUEST" description="personId es requerido y numérico." doc:name="Raise Bad Request" doc:id="sapi-sec-lm-400-001" />
+            </when>
+        </choice>
+        <flow-ref name="get-hcm-jwt" doc:name="JWT HCM" doc:id="sapi-sec-lm-jwt-001" />
+        <http:request method="GET" config-ref="HTTP_Request_Oracle" target="secPersonAssignments"
+            path="#['/hcmRestApi/resources/11.13.18.05/publicWorkers/' ++ vars.secPersonId ++ '/child/assignments']"
+            doc:name="GET asignación" doc:id="sapi-sec-lm-asg-001">
+            <http:headers><![CDATA[#[output application/java --- { "Rest-Framework-version": "4", "Accept-Encoding": "identity" }]]]></http:headers>
+            <http:query-params><![CDATA[#[output application/java --- { fields: "AssignmentId", onlyData: "true", limit: "5" }]]]></http:query-params>
+        </http:request>
+        <set-variable variableName="managerEmployeePersonId" value="#[vars.secPersonId]" doc:name="personId" doc:id="sapi-sec-lm-mp-001" />
+        <set-variable variableName="managerEmployeeAssignmentId" value="#[((vars.secPersonAssignments.items default [])[0].AssignmentId default '0') as String]" doc:name="assignmentId" doc:id="sapi-sec-lm-ma-001" />
+        <flow-ref name="resolve-line-manager-id" doc:name="Resolver jefe de línea" doc:id="sapi-sec-lm-resolve-001" />
+        <ee:transform doc:name="Response" doc:id="sapi-sec-lm-resp-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ personId: vars.secPersonId, lineManagerPersonId: if (vars.resolvedManagerId == null) null else (vars.resolvedManagerId as String) }]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+    </flow>
+
+</mule>

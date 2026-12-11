@@ -1,0 +1,265 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd">
+
+    <!--
+        SAPI-ORACLE - Autoaprobación de vacaciones (RF7 web / RF8 Colaborapp)
+
+        Si una solicitud sigue PENDIENTE (approval_status_cd = AWAITING) al llegar su primer día,
+        el sistema la aprueba sin intervención del jefe.
+
+          Scheduler principal  autoapproval.cron.main  (00:05 America/Mexico_City)
+          Scheduler reintento  autoapproval.cron.retry (07:00 America/Mexico_City)
+          Manual (pruebas)     POST /api/v1/jobs/autoapproval?dryRun=true|false&date=YYYY-MM-DD
+
+        1. Candidatas: reporte BIP Autoaprobacion_REP (sql/oracle-bip/reporte_autoaprobacion.sql)
+           con inicio entre max(goLiveDate, hoy - lookbackDays) y hoy, con su jefe de línea.
+        2. Reclamo idempotente (seguro con varias réplicas): INSERT en log_vacation_action_jobs con
+           job_id = auto_<absenceId>_<yyyyMMdd>_<corrida> ... ON CONFLICT DO NOTHING. Si otra
+           réplica ya la reclamó (0 filas), se omite.
+        3. Aprobación: patch-vacation-action-flow (el mismo del botón "Aprobar"), con el jefe de
+           línea como aprobador (JWT de HCM a su nombre), autorizo "Autoaprobación (sistema)" y
+           origen AUTO (si falla no se avisa al jefe; queda FAILED y la siguiente corrida reintenta).
+           En éxito el colaborador recibe la notificación y el correo de aprobación habituales.
+        4. Resumen en log: [AUTOAPPROVAL] corrida=... candidatas=... despachadas=... omitidas=... sinJefe=... errores=...
+
+        Se apaga con autoapproval.enabled=false (solo afecta a los schedulers).
+    -->
+
+    <!-- ── Schedulers ── -->
+    <flow name="autoapproval-scheduler-main-flow" maxConcurrency="1" doc:id="sapi-auto-sched-main-001">
+        <scheduler doc:name="Autoaprobación 00:05" doc:id="sapi-auto-sched-main-src-001">
+            <scheduling-strategy>
+                <cron expression="${autoapproval.cron.main}" timeZone="America/Mexico_City" />
+            </scheduling-strategy>
+        </scheduler>
+        <set-variable variableName="autoRun" value="MAIN" doc:name="Set autoRun" doc:id="sapi-auto-sched-main-run-001" />
+        <flow-ref name="autoapproval-scheduled-subflow" doc:name="Run" doc:id="sapi-auto-sched-main-ref-001" />
+    </flow>
+
+    <flow name="autoapproval-scheduler-retry-flow" maxConcurrency="1" doc:id="sapi-auto-sched-retry-001">
+        <scheduler doc:name="Autoaprobación reintento 07:00" doc:id="sapi-auto-sched-retry-src-001">
+            <scheduling-strategy>
+                <cron expression="${autoapproval.cron.retry}" timeZone="America/Mexico_City" />
+            </scheduling-strategy>
+        </scheduler>
+        <set-variable variableName="autoRun" value="RETRY" doc:name="Set autoRun" doc:id="sapi-auto-sched-retry-run-001" />
+        <flow-ref name="autoapproval-scheduled-subflow" doc:name="Run" doc:id="sapi-auto-sched-retry-ref-001" />
+    </flow>
+
+    <sub-flow name="autoapproval-scheduled-subflow" doc:id="sapi-auto-scheduled-001">
+        <choice doc:name="¿Habilitada?" doc:id="sapi-auto-scheduled-enabled-001">
+            <when expression="#[lower(p('autoapproval.enabled') default 'false') == 'true']">
+                <set-variable variableName="autoDryRun" value="#[false]" doc:name="Set dryRun" doc:id="sapi-auto-scheduled-dry-001" />
+                <set-variable variableName="autoToday" value="#[output application/java --- (now() &gt;&gt; 'America/Mexico_City') as Date]" doc:name="Set today" doc:id="sapi-auto-scheduled-today-001" />
+                <try doc:name="Try Run" doc:id="sapi-auto-scheduled-try-001">
+                    <flow-ref name="autoapproval-run-subflow" doc:name="Autoaprobación" doc:id="sapi-auto-scheduled-ref-001" />
+                    <error-handler>
+                        <on-error-continue type="ANY" doc:name="Log Error" doc:id="sapi-auto-scheduled-err-001">
+                            <logger level="ERROR" doc:id="sapi-auto-scheduled-err-log-001"
+                                message='#[output application/java --- "[AUTOAPPROVAL] CORRIDA FALLIDA | corrida=" ++ (vars.autoRun default "") ++ " | " ++ ((error.errorType.namespace default "") ++ ":" ++ (error.errorType.identifier default "")) ++ " | " ++ (error.description default "")]' />
+                        </on-error-continue>
+                    </error-handler>
+                </try>
+            </when>
+            <otherwise>
+                <logger level="DEBUG" doc:id="sapi-auto-scheduled-off-001" message="[AUTOAPPROVAL] deshabilitada (autoapproval.enabled=false)" />
+            </otherwise>
+        </choice>
+    </sub-flow>
+
+    <!-- ── Disparo manual (pruebas): POST /api/v1/jobs/autoapproval?dryRun=true|false&date=YYYY-MM-DD ── -->
+    <flow name="autoapproval-manual-flow" maxConcurrency="1" doc:id="sapi-auto-manual-001">
+        <set-variable variableName="autoRun" value="#[output application/java --- 'MANUAL' ++ (now() as String {format: 'HHmmss'})]" doc:name="Set autoRun" doc:id="sapi-auto-manual-run-001" />
+        <set-variable variableName="autoDryRun" value="#[lower((attributes.queryParams.dryRun default 'true') as String) != 'false']" doc:name="Set dryRun" doc:id="sapi-auto-manual-dry-001" />
+        <set-variable variableName="autoToday" doc:name="Set today" doc:id="sapi-auto-manual-today-001"
+            value="#[output application/java --- if (isEmpty(attributes.queryParams.date default '')) ((now() &gt;&gt; 'America/Mexico_City') as Date) else (attributes.queryParams.date as Date)]" />
+        <!-- Solo pruebas: from = inicio de la ventana (ignora goLiveDate/lookbackDays);
+             employeeNumber = procesar únicamente las solicitudes de ese colaborador -->
+        <set-variable variableName="autoFromOverride" value="#[output application/java --- if (isEmpty(attributes.queryParams['from'] default '')) null else (attributes.queryParams['from'] as Date)]" doc:name="Set from" doc:id="sapi-auto-manual-from-001" />
+        <set-variable variableName="autoOnlyEmployee" value="#[output application/java --- trim((attributes.queryParams.employeeNumber default '') as String)]" doc:name="Set employeeNumber" doc:id="sapi-auto-manual-emp-001" />
+        <flow-ref name="autoapproval-run-subflow" doc:name="Autoaprobación" doc:id="sapi-auto-manual-ref-001" />
+        <set-variable variableName="httpStatus" value="#[200]" doc:name="Set httpStatus" doc:id="sapi-auto-manual-status-001" />
+    </flow>
+
+    <!--
+        Núcleo. Entrada: vars.autoRun, vars.autoDryRun, vars.autoToday (Date)
+        Salida : payload JSON con el resumen (y las candidatas en dryRun)
+    -->
+    <sub-flow name="autoapproval-run-subflow" doc:id="sapi-auto-run-001">
+        <ee:transform doc:name="Ventana de fechas" doc:id="sapi-auto-run-window-001">
+            <ee:variables>
+                <ee:set-variable variableName="autoDesde"><![CDATA[%dw 2.0
+output application/java
+var hoy    = vars.autoToday as Date
+var goLive = if (isEmpty(p('autoapproval.goLiveDate') default "")) hoy else (p('autoapproval.goLiveDate') as Date)
+var atras  = hoy - (("P" ++ (p('autoapproval.lookbackDays') default "3") ++ "D") as Period)
+---
+if (vars.autoFromOverride != null) (vars.autoFromOverride as Date)
+else if (atras > goLive) atras else goLive]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-auto-run-log-start-001"
+            message='#[output application/java --- "[AUTOAPPROVAL] INICIO | corrida=" ++ vars.autoRun ++ " | dryRun=" ++ (vars.autoDryRun as String) ++ " | desde=" ++ (vars.autoDesde as String) ++ " | hasta=" ++ (vars.autoToday as String)]' />
+
+        <!-- Candidatas desde BI Publisher -->
+        <set-variable variableName="reportName" value="autoapproval" doc:name="Set reportName" doc:id="sapi-auto-run-report-001" />
+        <set-variable variableName="bipReportPath" value="${bip.report.autoapproval.path}" doc:name="Set bipReportPath" doc:id="sapi-auto-run-path-001" />
+        <set-variable variableName="bipFormat" value="xml" doc:name="Set bipFormat" doc:id="sapi-auto-run-format-001" />
+        <ee:transform doc:name="BIP Params" doc:id="sapi-auto-run-params-001">
+            <ee:variables>
+                <ee:set-variable variableName="bipParams"><![CDATA[%dw 2.0
+output application/java
+var fmt = p('bip.report.dateFormat')
+---
+[
+    { name: "p_start_date", value: (vars.autoDesde as Date) as String { format: fmt } },
+    { name: "p_end_date",   value: (vars.autoToday as Date) as String { format: fmt } },
+    { name: "p_limit",      value: (p('autoapproval.maxPerRun') default "500") as String }
+]]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+        <flow-ref name="call-bip-soap-subflow" doc:name="Call BI Publisher" doc:id="sapi-auto-run-bip-001" />
+
+        <!-- Filas POR NOMBRE de columna: BIP omite del XML las columnas NULL, así que leer por
+             posición correría las columnas (p. ej. una solicitud sin jefe). -->
+        <ee:transform doc:name="Parse Candidatas" doc:id="sapi-auto-run-parse-001">
+            <ee:variables>
+                <ee:set-variable variableName="autoCandidates"><![CDATA[%dw 2.0
+output application/java
+import fromBase64 from dw::core::Binaries
+ns soap http://schemas.xmlsoap.org/soap/envelope/
+ns pub http://xmlns.oracle.com/oxp/service/PublicReportService
+var raw  = vars.bipResponse.soap#Envelope.soap#Body.pub#runReportResponse.pub#runReportReturn.pub#reportBytes as String default ""
+var xml  = if (raw != "") read(fromBase64(raw), "application/xml") else {}
+var root = xml[0]
+var rows = if (root is Object) ((root filterObject ((v, k) -> ((k as String) startsWith "G_") or ((k as String) == "ROW"))) pluck $) else []
+fun s(v) = trim((v default "") as String)
+var soloEmpleado = (vars.autoOnlyEmployee default "") as String
+---
+rows filter (($ is Object) and (isEmpty(soloEmpleado) or s($.PERSON_NUMBER) == soloEmpleado)) map (r) -> {
+    absenceId       : s(r.ABSENCE_ID),
+    personId        : s(r.PERSON_ID),
+    personNumber    : s(r.PERSON_NUMBER),
+    nombre          : s(r.NOMBRE),
+    startDate       : s(r.START_DATE),
+    endDate         : s(r.END_DATE),
+    managerPersonId : s(r.MANAGER_PERSON_ID),
+    managerName     : s(r.MANAGER_NAME)
+}]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+        <!-- Liberar el sobre SOAP: si no, cada aprobación async (hasta maxPerRun) se lleva una copia de estas variables. -->
+        <remove-variable variableName="bipResponse" doc:name="Liberar sobre SOAP" doc:id="sapi-auto-run-free-soap-001" />
+        <remove-variable variableName="bipMessage" doc:name="Liberar respuesta BIP" doc:id="sapi-auto-run-free-msg-001" />
+        <remove-variable variableName="bipParams" doc:name="Liberar params BIP" doc:id="sapi-auto-run-free-params-001" />
+        <set-variable variableName="autoStats" value="#[output application/java --- { candidatas: sizeOf(vars.autoCandidates default []), despachadas: 0, omitidas: 0, sinJefe: 0, errores: 0 }]" doc:name="Init stats" doc:id="sapi-auto-run-stats-001" />
+
+        <choice doc:name="¿dryRun?" doc:id="sapi-auto-run-dry-choice-001">
+            <when expression="#[vars.autoDryRun == true]">
+                <logger level="INFO" doc:id="sapi-auto-run-dry-log-001"
+                    message='#[output application/java --- "[AUTOAPPROVAL] DRY-RUN | candidatas=" ++ (vars.autoStats.candidatas as String)]' />
+            </when>
+            <otherwise>
+                <!-- La lista viaja en el payload del foreach y no como variable, para no copiarla a cada aprobación async. -->
+                <set-payload value="#[vars.autoCandidates default []]" doc:name="Candidatas a payload" doc:id="sapi-auto-run-cand-payload-001" />
+                <remove-variable variableName="autoCandidates" doc:name="Liberar candidatas" doc:id="sapi-auto-run-free-cand-001" />
+                <foreach collection="#[payload]" doc:name="Por solicitud" doc:id="sapi-auto-run-foreach-001">
+                    <set-variable variableName="autoItem" value="#[payload]" doc:name="Set autoItem" doc:id="sapi-auto-run-item-001" />
+                    <try doc:name="Try Solicitud" doc:id="sapi-auto-run-item-try-001">
+                        <choice doc:name="¿Tiene jefe?" doc:id="sapi-auto-run-mgr-choice-001">
+                            <when expression="#[isEmpty(vars.autoItem.managerPersonId) or isEmpty(vars.autoItem.absenceId)]">
+                                <logger level="WARN" doc:id="sapi-auto-run-nomgr-log-001"
+                                    message='#[output application/java --- "[AUTOAPPROVAL] SIN JEFE | absenceId=" ++ vars.autoItem.absenceId ++ " | colaborador=" ++ vars.autoItem.personNumber]' />
+                                <set-variable variableName="autoStats" value="#[vars.autoStats ++ { sinJefe: vars.autoStats.sinJefe + 1 }]" doc:name="sinJefe++" doc:id="sapi-auto-run-nomgr-inc-001" />
+                            </when>
+                            <otherwise>
+                                <set-variable variableName="autoClaimId" doc:name="Set claim id" doc:id="sapi-auto-run-claimid-001"
+                                    value="#[output application/java --- 'auto_' ++ vars.autoItem.absenceId ++ '_' ++ ((vars.autoToday as Date) as String {format: 'yyyyMMdd'}) ++ '_' ++ vars.autoRun]" />
+                                <db:insert doc:name="Reclamar solicitud" doc:id="sapi-auto-run-claim-001" config-ref="PostgreSQL_Config" target="autoClaim">
+                                    <db:sql><![CDATA[INSERT INTO log_vacation_action_jobs
+    (job_id, absence_id, person_id, action, status, message, manager_person_id, employee_person_id, autorizo, expires_at)
+VALUES
+    (:jobId, :absenceId, :personId, 'AUTO_APPROVE', 'PROCESSING', 'Autoaprobación en curso', :managerId, :personId, 'AUTOAPROBACION', NOW() + INTERVAL '30 days')
+ON CONFLICT (job_id) DO NOTHING]]></db:sql>
+                                    <db:input-parameters><![CDATA[#[output application/java
+---
+{
+    "jobId"     : vars.autoClaimId,
+    "absenceId" : vars.autoItem.absenceId,
+    "personId"  : vars.autoItem.personId,
+    "managerId" : vars.autoItem.managerPersonId
+}]]]></db:input-parameters>
+                                </db:insert>
+                                <choice doc:name="¿Reclamada?" doc:id="sapi-auto-run-claimed-001">
+                                    <when expression="#[(vars.autoClaim.affectedRows default 0) == 0]">
+                                        <set-variable variableName="autoStats" value="#[vars.autoStats ++ { omitidas: vars.autoStats.omitidas + 1 }]" doc:name="omitidas++" doc:id="sapi-auto-run-skip-inc-001" />
+                                    </when>
+                                    <otherwise>
+                                        <set-payload doc:name="Body aprobación" doc:id="sapi-auto-run-body-001"
+                                            value='#[output application/java --- {
+    absenceId        : vars.autoItem.absenceId,
+    personId         : vars.autoItem.managerPersonId,
+    employeePersonId : vars.autoItem.personId,
+    action           : "APPROVE",
+    comments         : "Aprobada automáticamente al iniciar el periodo de vacaciones.",
+    autorizo         : "Autoaprobación (sistema)",
+    origen           : "AUTO"
+}]' />
+                                        <flow-ref name="patch-vacation-action-flow" doc:name="Aprobar (flujo existente)" doc:id="sapi-auto-run-approve-001" />
+                                        <db:update doc:name="Reclamo DISPATCHED" doc:id="sapi-auto-run-dispatched-001" config-ref="PostgreSQL_Config" target="autoUpd">
+                                            <db:sql><![CDATA[UPDATE log_vacation_action_jobs
+   SET status = 'DISPATCHED',
+       message = :message,
+       updated_at = NOW()
+ WHERE job_id = :jobId]]></db:sql>
+                                            <db:input-parameters><![CDATA[#[output application/java
+---
+{ "jobId": vars.autoClaimId, "message": "Enviada a aprobación; jobId de la acción: " ++ ((vars.jobId default "") as String) }]]]></db:input-parameters>
+                                        </db:update>
+                                        <logger level="INFO" doc:id="sapi-auto-run-ok-log-001"
+                                            message='#[output application/java --- "[AUTOAPPROVAL] DESPACHADA | absenceId=" ++ vars.autoItem.absenceId ++ " | colaborador=" ++ vars.autoItem.personNumber ++ " | inicio=" ++ vars.autoItem.startDate ++ " | jefe=" ++ vars.autoItem.managerPersonId ++ " | jobId=" ++ ((vars.jobId default "") as String)]' />
+                                        <set-variable variableName="autoStats" value="#[vars.autoStats ++ { despachadas: vars.autoStats.despachadas + 1 }]" doc:name="despachadas++" doc:id="sapi-auto-run-ok-inc-001" />
+                                    </otherwise>
+                                </choice>
+                            </otherwise>
+                        </choice>
+                        <error-handler>
+                            <on-error-continue type="ANY" doc:name="Error por solicitud" doc:id="sapi-auto-run-item-err-001">
+                                <logger level="ERROR" doc:id="sapi-auto-run-item-err-log-001"
+                                    message='#[output application/java --- "[AUTOAPPROVAL] ERROR | absenceId=" ++ ((vars.autoItem.absenceId default "") as String) ++ " | " ++ ((error.errorType.namespace default "") ++ ":" ++ (error.errorType.identifier default "")) ++ " | " ++ (error.description default "")]' />
+                                <set-variable variableName="autoStats" value="#[vars.autoStats ++ { errores: vars.autoStats.errores + 1 }]" doc:name="errores++" doc:id="sapi-auto-run-err-inc-001" />
+                            </on-error-continue>
+                        </error-handler>
+                    </try>
+                </foreach>
+            </otherwise>
+        </choice>
+
+        <logger level="INFO" doc:name="Logger Resumen" doc:id="sapi-auto-run-summary-001"
+            message='#[output application/java --- "[AUTOAPPROVAL] FIN | corrida=" ++ vars.autoRun ++ " | dryRun=" ++ (vars.autoDryRun as String) ++ " | candidatas=" ++ (vars.autoStats.candidatas as String) ++ " | despachadas=" ++ (vars.autoStats.despachadas as String) ++ " | omitidas=" ++ (vars.autoStats.omitidas as String) ++ " | sinJefe=" ++ (vars.autoStats.sinJefe as String) ++ " | errores=" ++ (vars.autoStats.errores as String)]' />
+
+        <ee:transform doc:name="Resumen" doc:id="sapi-auto-run-response-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    corrida   : vars.autoRun,
+    dryRun    : vars.autoDryRun,
+    desde     : vars.autoDesde as String,
+    hasta     : vars.autoToday as String,
+    resumen   : vars.autoStats,
+    candidatas: if (vars.autoDryRun) (vars.autoCandidates default []) else []
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+    </sub-flow>
+
+</mule>

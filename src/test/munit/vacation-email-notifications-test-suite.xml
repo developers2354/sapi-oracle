@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:munit="http://www.mulesoft.org/schema/mule/munit"
+      xmlns:munit-tools="http://www.mulesoft.org/schema/mule/munit-tools"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/munit http://www.mulesoft.org/schema/mule/munit/current/mule-munit.xsd
+http://www.mulesoft.org/schema/mule/munit-tools http://www.mulesoft.org/schema/mule/munit-tools/current/mule-munit-tools.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <munit:config name="vacation-email-notifications-test-config" />
+
+    <munit:test name="eligible-public-worker-dispatches-email-event-test"
+                description="publicWorkers válido entrega un único evento al SAPI SMTP.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-oracle-email-contact-http-001&quot;]" />
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/json" value='#[output application/json --- {items: [{PersonId: 300000000000101, DisplayName: "Persona Ejemplo", Username: "90000000", WorkEmail: "persona.ejemplo@example.com"}]}]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-oracle-dispatch-email-http-001&quot;]" />
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/json" value='#[output application/json --- {data: {status: "ACCEPTED"}}]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set Email Variables">
+                <munit:payload value="#[null]" />
+                <munit:variables>
+                    <munit:variable key="emailRecipientPersonId" value="300000000000101" />
+                    <munit:variable key="emailEventType" value="VACATION_APPROVED" />
+                    <munit:variable key="emailEventId" value="VACATION_APPROVED-100" />
+                    <munit:variable key="emailAbsenceId" value="100" />
+                    <munit:variable key="emailVacation" value='#[{employeeName: "Persona Ejemplo", startDate: "2026-09-25", endDate: "2026-09-26", totalDays: 1.5}]' />
+                </munit:variables>
+            </munit:set-event>
+            <flow-ref name="dispatch-vacation-email-notification" />
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[vars.emailContact.canSendEmail]" is="#[MunitTools::equalTo(true)]" />
+            <munit-tools:verify-call processor="http:request" times="1">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-oracle-dispatch-email-http-001&quot;]" />
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+        </munit:validation>
+    </munit:test>
+
+    <munit:test name="no-inbox-public-worker-does-not-dispatch-email-event-test"
+                description="Una letra seguida de ocho dígitos no tiene buzón y se omite.">
+        <munit:behavior>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-oracle-email-contact-http-001&quot;]" />
+                </munit-tools:with-attributes>
+                <munit-tools:then-return>
+                    <munit-tools:payload mediaType="application/json" value='#[output application/json --- {items: [{PersonId: 300000000000101, DisplayName: "Cuenta Genérica", Username: "90146202", WorkEmail: "b90146202@example.io"}]}]' />
+                </munit-tools:then-return>
+            </munit-tools:mock-when>
+            <munit-tools:mock-when processor="http:request">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-oracle-dispatch-email-http-001&quot;]" />
+                </munit-tools:with-attributes>
+            </munit-tools:mock-when>
+        </munit:behavior>
+        <munit:execution>
+            <munit:set-event doc:name="Set No Inbox Variables">
+                <munit:payload value="#[null]" />
+                <munit:variables>
+                    <munit:variable key="emailRecipientPersonId" value="300000000000101" />
+                    <munit:variable key="emailEventType" value="VACATION_REQUESTED" />
+                    <munit:variable key="emailEventId" value="VACATION_REQUESTED-101" />
+                    <munit:variable key="emailAbsenceId" value="101" />
+                    <munit:variable key="emailVacation" value='#[{employeeName: "Cuenta Genérica", startDate: "2026-09-25", endDate: "2026-09-25", totalDays: 1}]' />
+                </munit:variables>
+            </munit:set-event>
+            <flow-ref name="dispatch-vacation-email-notification" />
+        </munit:execution>
+        <munit:validation>
+            <munit-tools:assert-that expression="#[vars.emailContact.canSendEmail]" is="#[MunitTools::equalTo(false)]" />
+            <munit-tools:verify-call processor="http:request" times="0">
+                <munit-tools:with-attributes>
+                    <munit-tools:with-attribute attributeName="doc:id" whereValue="#[&quot;sapi-oracle-dispatch-email-http-001&quot;]" />
+                </munit-tools:with-attributes>
+            </munit-tools:verify-call>
+        </munit:validation>
+    </munit:test>
+</mule>

@@ -1,0 +1,212 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        SAPI - GET /api/v1/workers/search
+        Búsqueda de reportes directos en Oracle HCM.
+
+        Oracle endpoint:
+          GET /publicWorkers/{personId}/child/assignments/{assignmentId}/child/allReports
+
+        Query params entrada:
+          - personId      (requerido)              : PersonId del trabajador en Oracle HCM
+          - assignmentId  (requerido)              : AssignmentId del trabajador en Oracle HCM
+          - personNumber  (opcional, uno requerido) : Filtro por PersonNumber LIKE 'val%'
+          - displayName   (opcional, uno requerido) : Filtro por DisplayName LIKE 'val%'
+          - departmentId  (opcional)               : Agrega ;DepartmentId=<id> al q
+          - limit         (opcional)               : Default 25
+          - offset        (opcional)               : Default 0
+
+        Al menos uno de personNumber o displayName debe enviarse.
+        Son mutuamente excluyentes (no se combinan entre sí).
+
+        Oracle q construido dinámicamente (separador ;):
+          Solo pn       : PersonNumber LIKE 'valor%'
+          Solo dn       : DisplayName LIKE 'valor%'
+          pn + dept     : PersonNumber LIKE 'valor%';DepartmentId=<id>
+          dn + dept     : DisplayName LIKE 'valor%';DepartmentId=<id>
+    -->
+    <flow name="get-search-workers-flow" doc:id="sapi-get-search-workers-001">
+
+        <!-- Sin listener: enrutado por APIKit → get:\workers\search:sapi-oracle-config -->
+
+        <!-- Captura de parámetros -->
+        <set-variable variableName="personId"
+            value="#[attributes.queryParams.personId default '']"
+            doc:name="Set personId" doc:id="sapi-var-sw-pid-001" />
+        <set-variable variableName="assignmentId"
+            value="#[attributes.queryParams.assignmentId default '']"
+            doc:name="Set assignmentId" doc:id="sapi-var-sw-aid-001" />
+        <set-variable variableName="personNumber"
+            value="#[attributes.queryParams.personNumber default '']"
+            doc:name="Set personNumber" doc:id="sapi-var-sw-pn-001" />
+        <set-variable variableName="displayName"
+            value="#[attributes.queryParams.displayName default '']"
+            doc:name="Set displayName" doc:id="sapi-var-sw-dn-001" />
+        <set-variable variableName="departmentId"
+            value="#[attributes.queryParams.departmentId default '']"
+            doc:name="Set departmentId" doc:id="sapi-var-sw-dept-001" />
+        <set-variable variableName="limit"
+            value="#[attributes.queryParams.limit default '25']"
+            doc:name="Set limit" doc:id="sapi-var-sw-limit-001" />
+        <set-variable variableName="offset"
+            value="#[attributes.queryParams.offset default '0']"
+            doc:name="Set offset" doc:id="sapi-var-sw-offset-001" />
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-log-sw-start-001"
+            message='#["Executing | " ++ flow.name ++ " | personId=" ++ vars.personId ++ " | assignmentId=" ++ vars.assignmentId ++ " | personNumber=" ++ vars.personNumber ++ " | displayName=" ++ (vars.displayName default "N/A") ++ " | departmentId=" ++ (vars.departmentId default "N/A")]' />
+
+        <!-- Validar params requeridos -->
+        <choice doc:name="Validar params requeridos" doc:id="sapi-choice-sw-val-001">
+            <when expression="#[vars.personId == '' or vars.personId == null or vars.assignmentId == '' or vars.assignmentId == null or ((vars.personNumber == '' or vars.personNumber == null) and (vars.displayName == '' or vars.displayName == null))]">
+                <set-variable variableName="httpStatus" value="400"
+                    doc:name="Status 400" doc:id="sapi-var-sw-400-001" />
+                <ee:transform doc:name="Error 400" doc:id="sapi-transform-sw-400-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "code"    : "BAD_REQUEST",
+    "message" : "Los parámetros 'personId' y 'assignmentId' son requeridos. Además debe enviarse 'personNumber' o 'displayName'."
+}]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+            </when>
+            <otherwise>
+                <!-- Obtener token JWT para Oracle HCM -->
+                <flow-ref name="get-hcm-jwt" doc:name="HCM Token" doc:id="sapi-sw-hcm-token-001" />
+
+                <!-- Construir baseQ antes del request -->
+                <ee:transform doc:name="Build baseQ" doc:id="sapi-transform-sw-baseq-001">
+                    <ee:variables>
+                        <ee:set-variable variableName="baseQ"><![CDATA[%dw 2.0
+output application/java
+---
+if (vars.personNumber != '' and vars.personNumber != null)
+    ("PersonNumber LIKE '%" ++ vars.personNumber ++ "%'")
+else
+    ("DisplayName LIKE '%" ++ vars.displayName ++ "%'")]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+
+                <!-- Llamar Oracle HCM allReports con path params -->
+                <try doc:name="Try Oracle Search" doc:id="sapi-try-sw-001">
+                    <http:request
+                        method="GET"
+                        doc:name="GET allReports search"
+                        doc:id="sapi-oracle-sw-001"
+                        config-ref="HTTP_Request_Oracle"
+                        path="/hcmRestApi/resources/11.13.18.05/publicWorkers/{personId}/child/assignments/{assignmentId}/child/allReports">
+                        <http:headers><![CDATA[#[output application/java
+---
+{
+    "Rest-Framework-version": "4"
+}]]]></http:headers>
+                        <http:uri-params><![CDATA[#[output application/java
+---
+{
+    "personId"     : vars.personId,
+    "assignmentId" : vars.assignmentId
+}]]]></http:uri-params>
+                        <http:query-params><![CDATA[#[output application/java
+---
+{
+    "fields"       : "AssignmentId,PersonId,PersonNumber,AssignmentNumber,AssignmentName,DisplayName,DepartmentId",
+    "limit"        : if (vars.departmentId != '' and vars.departmentId != null) "100" else vars.limit,
+    "offset"       : vars.offset,
+    "onlyData"     : "true",
+    "orderBy"      : "DisplayName",
+    "totalResults" : "false",
+    "q"            : vars.baseQ
+}]]]></http:query-params>
+                    </http:request>
+
+                    <error-handler>
+                        <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                            <!-- Descompresión gzip + log + response centralizados en handler global de sapi-oracle-main -->
+                            <set-variable variableName="oracleRawStream"      value="#[error.errorMessage.payload]" doc:name="Save Oracle Error Stream"/>
+                            <set-variable variableName="oracleHttpStatus"     value="#[error.errorType.identifier]" doc:name="Save Oracle HTTP Status"/>
+                            <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save Oracle Error Description"/>
+                            <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#[error.description]" />
+                        </on-error-propagate>
+                        <on-error-propagate type="HTTP:CONNECTIVITY">
+                            <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to Oracle: ' ++ error.description]" />
+                        </on-error-propagate>
+                        <on-error-propagate type="HTTP:TIMEOUT">
+                            <raise-error type="APP:TIMEOUT_ERROR" description="#['Oracle request timed out: ' ++ error.description]" />
+                        </on-error-propagate>
+                    </error-handler>
+                </try>
+
+                <!-- Transform 1: Calcular filteredItems (map + filter client-side) -->
+                <ee:transform doc:name="Filter Items" doc:id="sapi-transform-sw-filter-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/java
+---
+payload]]></ee:set-payload>
+                    </ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="filteredItems"><![CDATA[%dw 2.0
+output application/java
+fun toItem(i) = {
+    "num_centro"  : i.DepartmentId   as Number default 0,
+    "num_empleado": i.PersonNumber   as String default "",
+    "nom_empleado": i.DisplayName    as String default "",
+    "puesto"      : i.AssignmentName as String default "",
+    "PersonId"    : i.PersonId       as String default "",
+    "assignmentId": i.AssignmentId   as String default ""
+}
+---
+if (vars.departmentId != '' and vars.departmentId != null)
+    (payload.items default []) map toItem($) filter (($.num_centro as String default "") == vars.departmentId)
+else
+    (payload.items default []) map toItem($)]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+
+                <!-- Transform 2: Construir respuesta JSON con paginación -->
+                <ee:transform doc:name="Build Response" doc:id="sapi-transform-sw-001">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+import drop, take from dw::core::Arrays
+output application/json
+---
+do {
+    var off   = vars.offset as Number
+    var lim   = vars.limit as Number
+    var all   = vars.filteredItems default []
+    var paged = take(drop(all, off), lim)
+    ---
+    {
+        "data": {
+            "response": {
+                "empleados"   : paged
+            }
+        },
+        "meta": {
+            "status"       : "SUCCESS",
+            "time_elapsed" : "0ms",
+            "id_transaction": "vacaciones_v1_" ++ uuid()
+        }
+    }
+}]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+
+                <logger level="INFO" doc:name="Logger Response" doc:id="sapi-log-sw-resp-001"
+                    message='#["Search Workers | personId=" ++ vars.personId ++ " | personNumber=" ++ vars.personNumber ++ " | results=" ++ (sizeOf(vars.filteredItems default []) as String)]' />
+            </otherwise>
+        </choice>
+
+    </flow>
+
+</mule>

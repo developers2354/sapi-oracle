@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        SAPI - GET /api/v1/employee/direct-reports?personId={personId}&assignmentId={assignmentId}
+        Consulta los reportes directos de un gerente en Oracle HCM.
+        Retorna lista limpia de empleados para que el gerente seleccione el suplente.
+    -->
+    <flow name="get-direct-reports-flow" doc:id="sapi-get-direct-reports-001">
+
+        <!-- Sin listener: enrutado por APIKit → get:\employee\direct-reports:sapi-oracle-config -->
+
+        <logger level="INFO" doc:name="Logger Inicio"
+            message='#["Executing | " ++ flow.name ++ " | personId=" ++ (attributes.queryParams.personId default "") ++ " | assignmentId=" ++ (attributes.queryParams.assignmentId default "") ++ " | limit=" ++ (attributes.queryParams.limit default "25") ++ " | offset=" ++ (attributes.queryParams.offset default "0")]' />
+
+        <!-- Guardar parámetros en variables -->
+        <set-variable variableName="personId"
+            value="#[attributes.queryParams.personId default '']"
+            doc:name="Set personId" doc:id="sapi-var-personid-001" />
+        <set-variable variableName="assignmentId"
+            value="#[attributes.queryParams.assignmentId default '']"
+            doc:name="Set assignmentId" doc:id="sapi-var-assignmentid-001" />
+        <!-- 500 (máximo de Oracle REST): con 25 la Estructura cortaba a los directores con más reportes directos -->
+        <set-variable variableName="limit"
+            value="#[attributes.queryParams.limit default '500']"
+            doc:name="Set limit" doc:id="sapi-var-dr-limit-001" />
+        <set-variable variableName="offset"
+            value="#[attributes.queryParams.offset default '0']"
+            doc:name="Set offset" doc:id="sapi-var-dr-offset-001" />
+
+        <flow-ref doc:name="HCM Token" doc:id="580d8ec2-cac5-4459-b2e0-7fb934b2ccee" name="get-hcm-jwt" />
+		<try doc:name="Try Oracle Call" doc:id="sapi-try-direct-reports-001">
+            <http:request
+                method="GET"
+                doc:name="GET Direct Reports Oracle"
+                doc:id="sapi-oracle-direct-reports-001"
+                config-ref="HTTP_Request_Oracle"
+                path="/hcmRestApi/resources/11.13.18.05/publicWorkers/{personId}/child/assignments/{assignmentId}/child/directReports">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Rest-Framework-version": "4"
+}]]]></http:headers>
+                <http:uri-params><![CDATA[#[output application/java
+---
+{
+    "personId"     : vars.personId,
+    "assignmentId" : vars.assignmentId
+}]]]></http:uri-params>
+                <http:query-params><![CDATA[#[output application/java
+---
+{
+    "fields"       : "PersonId,DisplayName,AssignmentId,AssignmentName,AssignmentNumber,DirectReportsCount,AllReportsCount",
+    "finder"       : "findDirectReports;WorkerType=C N E",
+    "limit"        : vars.limit,
+    "offset"       : vars.offset,
+    "onlyData"     : "true",
+    "orderBy"      : "DirectReportsCount:desc,DisplayName",
+    "totalResults" : "false"
+}]]]></http:query-params>
+            </http:request>
+            <error-handler>
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                    <!-- Leer el stream inmediatamente antes de que se cierre/consuma -->
+                    <set-variable variableName="oracleRawStream" value="#[error.errorMessage.payload]" doc:name="Save Oracle Error Stream" />
+                    <set-variable variableName="oracleHttpStatus"     value="#[error.errorType.identifier]" doc:name="Save Oracle HTTP Status" />
+                    <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save Oracle Error Description" />
+                    <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#[error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to Oracle: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Oracle request timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <!-- Transformar respuesta de Oracle al modelo limpio -->
+        <ee:transform doc:name="Format Direct Reports Response" doc:id="sapi-transform-direct-reports-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload.items default [] map (item) -> {
+    "personId"           : item.PersonId        default "",
+    "displayName"        : item.DisplayName     default "",
+    "assignmentId"       : item.AssignmentId    default "",
+    "assignmentName"     : item.AssignmentName  default "",
+    "assignmentNumber"   : item.AssignmentNumber default "",
+    "directReportsCount" : item.DirectReportsCount as Number default 0,
+    "allReportsCount"    : item.AllReportsCount as Number default 0,
+    "isManager"          : ((item.DirectReportsCount default "0") as Number) > 0
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Response"
+            doc:id="sapi-logger-direct-reports-001"
+            message='#["Direct Reports Response -> " ++ (sizeOf(payload) as String) ++ " registros"]' />
+    </flow>
+
+</mule>

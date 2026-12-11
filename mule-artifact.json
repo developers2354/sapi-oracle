@@ -1,0 +1,14 @@
+{
+  "name": "sapi-oracle",
+  "minMuleVersion": "4.9.0",
+  "javaSpecificationVersions": [
+    "17"
+  ],
+  "secureProperties": [
+    "mule.key",
+    "bip.user",
+    "bip.password",
+    "db.user",
+    "db.password"
+  ]
+}

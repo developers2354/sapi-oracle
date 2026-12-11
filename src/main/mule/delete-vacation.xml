@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        SAPI Oracle - DELETE /vacations/{absenceId}
+        ============================================
+        Elimina (retira) un registro de ausencia en Oracle HCM usando el batch API.
+        Actualiza el absenceStatusCd a ORA_WITHDRAWN (equivalente a cancelar/eliminar).
+
+        Variables esperadas (seteadas por el router en sapi-oracle.xml):
+          - vars.absenceId  : ID de la ausencia (PersonAbsenceEntryId)
+          - vars.personId   : PersonId del dueño (lo fija bapi desde Oracle; auditoría)
+    -->
+    <flow name="delete-vacation-flow" doc:id="sapi-del-vac-flow-001">
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-del-vac-log-start-001"
+            message='#["Executing | " ++ flow.name ++ " | absenceId=" ++ (vars.absenceId default "") ++ " | personId=" ++ (vars.personId default "")]' />
+
+        <!-- Paso 1: Construir el batch request para Oracle HCM -->
+        <ee:transform doc:name="Build Oracle Batch Delete Request" doc:id="sapi-del-vac-build-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var absenceId = (vars.absenceId default "") as String
+---
+{
+    "parts": [
+        {
+            "id"       : "part1",
+            "path"     : "/absences/" ++ absenceId,
+            "operation": "update",
+            "payload"  : {
+                "absenceStatusCd": "ORA_WITHDRAWN"
+            }
+        }
+    ]
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="DEBUG" doc:name="Oracle Delete Request Detail" doc:id="sapi-del-vac-log-req-001"
+            message='#[output application/java --- "ORACLE DELETE REQUEST | " ++ flow.name ++ " | absenceId=" ++ (vars.absenceId default "") ++ " | payload=" ++ write(payload, "application/json")]' />
+
+        <!-- Paso 2: Obtener JWT de Oracle HCM -->
+        <flow-ref doc:name="HCM Token" doc:id="sapi-del-vac-jwt-001" name="get-hcm-jwt" />
+
+        <!-- Paso 3: POST batch a Oracle HCM para retirar la ausencia -->
+        <try doc:name="Try Oracle Batch Delete" doc:id="sapi-del-vac-try-001">
+            <http:request method="POST"
+                doc:name="Batch Withdraw Absence Oracle"
+                doc:id="sapi-del-vac-http-001"
+                config-ref="HTTP_Request_Oracle"
+                path="/hcmRestApi/resources/11.13.18.05/">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Rest-Framework-version" : "4",
+    "Content-Type"           : "application/vnd.oracle.adf.batch+json",
+    "Accept-Encoding"        : "gzip"
+}]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                    <!-- Descompresión gzip + log + response centralizados en handler global de sapi-oracle-main -->
+                    <set-variable variableName="oracleRawStream"      value="#[error.errorMessage.payload]" doc:name="Save Oracle Error Stream" doc:id="sapi-del-vac-sv-stream-001"/>
+                    <set-variable variableName="oracleHttpStatus"     value="#[error.errorType.identifier]" doc:name="Save Oracle HTTP Status" doc:id="sapi-del-vac-sv-status-001"/>
+                    <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save Oracle Error Description" doc:id="sapi-del-vac-sv-desc-001"/>
+                    <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#[error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR"
+                        description="#['Cannot connect to Oracle: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR"
+                        description="#['Oracle request timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <!-- Paso 4: Formatear respuesta exitosa -->
+        <ee:transform doc:name="Format Response" doc:id="sapi-del-vac-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "status" : "200",
+    "message": "Vacaciones eliminadas correctamente"
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Fin" doc:id="sapi-del-vac-log-fin-001"
+            message='#["Completed | " ++ flow.name ++ " | absenceId=" ++ (vars.absenceId default "") ++ " | status=200"]' />
+    </flow>
+
+</mule>

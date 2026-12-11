@@ -1,0 +1,134 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        Ubica el plan de acumulación de HCM que corresponde a un tipo de ausencia y calcula
+        hasta qué fecha se pueden usar sus días (regla de negocio: los días de vacaciones
+        cambian al llegar el aniversario y los "pendientes del año pasado" solo valen 6 meses
+        después de cargarse).
+
+        Las fechas salen del periodo del plan en HCM (planBalances), no se recalculan aquí.
+          - Año en curso / Directivos / Días adicionales: hasta planPeriodEndDate (día antes del aniversario).
+          - Pendientes del año pasado: planPeriodStartDate + 6 meses - 1 día (sin pasar de planPeriodEndDate).
+
+        Entrada (variables):
+          vars.token                 token HCM ya generado (get-hcm-jwt)
+          vars.planPersonId          personId del colaborador
+          vars.planAbsenceTypeId     absenceTypeId solicitado
+          vars.planAbsenceTypeName   nombre del tipo (opcional; si no viene se busca en absenceTypesLOV)
+
+        Salida:
+          vars.planPeriod = { tipoPlan, absenceTypeName, planName, planEncontrado,
+                              planPeriodStartDate, planPeriodEndDate, fechaLimite }
+
+        Los errores HTTP de Oracle se propagan al flujo que lo invoca.
+    -->
+    <sub-flow name="resolve-vacation-plan-period" doc:id="sapi-plan-period-subflow-001">
+
+        <choice doc:name="Absence Type Name Known?" doc:id="sapi-plan-period-choice-name-001">
+            <when expression="#[isEmpty((vars.planAbsenceTypeName default '') as String)]">
+                <http:request method="GET" doc:name="GET absenceTypesLOV" doc:id="sapi-plan-period-lov-001"
+                    config-ref="HTTP_Request_Oracle"
+                    path="/hcmRestApi/resources/11.13.18.05/absenceTypesLOV"
+                    target="planAbsenceTypesLov">
+                    <http:headers><![CDATA[#[output application/java
+---
+{
+    "Rest-Framework-version" : "4"
+}]]]></http:headers>
+                    <http:query-params><![CDATA[#[output application/java
+---
+{
+    "finder"   : "findByWord;PersonId=" ++ ((vars.planPersonId default "0") as String),
+    "onlyData" : "true",
+    "fields"   : "AbsenceTypeId,AbsenceTypeName",
+    "limit"    : "50"
+}]]]></http:query-params>
+                </http:request>
+                <set-variable variableName="planAbsenceTypeName" doc:name="Set Absence Type Name" doc:id="sapi-plan-period-set-name-001"
+                    value="#[%dw 2.0
+output application/java
+var items = (vars.planAbsenceTypesLov.items default []) as Array
+---
+((items filter ((t) -> ((t.AbsenceTypeId default '') as String) == ((vars.planAbsenceTypeId default '') as String)))[0].AbsenceTypeName default '') as String]" />
+            </when>
+        </choice>
+
+        <!-- planBalances: si quien invoca ya lo trajo (tipos con saldos: una sola consulta por persona)
+             se reutiliza; si no, se consulta aquí. -->
+        <choice doc:name="¿planBalances ya cargado?" doc:id="sapi-plan-period-pb-choice-001">
+            <when expression="#[vars.planBalancesResponse == null]">
+                <flow-ref name="load-plan-balances" doc:name="planBalances" doc:id="sapi-plan-period-pb-ref-001" />
+            </when>
+        </choice>
+
+        <!-- ee:transform con CDATA: en un atributo XML los saltos de línea se vuelven espacios
+             y un comentario // se comería el resto del script. -->
+        <ee:transform doc:name="Resolve Plan Period" doc:id="sapi-plan-period-resolve-001">
+            <ee:message />
+            <ee:variables>
+                <ee:set-variable variableName="planPeriod"><![CDATA[%dw 2.0
+output application/java
+var typeName = lower((vars.planAbsenceTypeName default '') as String)
+// Palabra clave común entre el nombre del tipo de ausencia y el nombre del plan en HCM
+var key = if (typeName contains 'pendiente') 'pendiente'
+          else if (typeName contains 'directivo') 'directivo'
+          else if (typeName contains 'adicional') 'adicional'
+          else if (typeName contains 'antig') 'antig'
+          else null
+var items = (vars.planBalancesResponse.items default []) as Array
+var matched = if (key != null) (items filter ((p) -> lower((p.planName default '') as String) contains key))[0] else null
+// Todos los planes comparten el periodo de aniversario; si no se encuentra el del tipo se usa el primero
+var plan = matched default items[0]
+var startDate = plan.planPeriodStartDate default null
+var endDate = (plan.planPeriodEndDate default ((now() as Date).year as String ++ '-12-31')) as String
+// Pendientes valen 6 meses desde el aniversario. Dos configuraciones posibles en HCM:
+//  - Periodo de Pendientes igual al de Antigüedad (empieza en el aniversario): límite = inicio + 6 meses - 1 día.
+//  - Periodo de Pendientes recorrido 6 meses (fórmula GCP_MEX_ABS_PLAN_PEND_6M_ANNIVERSARY):
+//    HCM pierde el saldo al cerrar su periodo, así que el límite es el fin del periodo.
+// Referencia: el plan de Antigüedad o, si no lo tiene, cualquier otro plan que no sea Pendientes
+var antigPlan = (items filter ((p) -> lower((p.planName default '') as String) contains 'antig'))[0]
+                default (items filter ((p) -> not (lower((p.planName default '') as String) contains 'pendiente')))[0]
+var antigStart = antigPlan.planPeriodStartDate default null
+var pendientesShifted = antigStart != null and startDate != null and (antigStart as String) != (startDate as String)
+var pendientesLimit = if (key == 'pendiente' and startDate != null and not pendientesShifted)
+                          (((startDate as Date) + |P6M| - |P1D|) as String {format: 'yyyy-MM-dd'})
+                      else null
+---
+{
+    tipoPlan            : key,
+    absenceTypeName     : vars.planAbsenceTypeName default '',
+    planName            : plan.planName default null,
+    planEncontrado      : matched != null,
+    planPeriodStartDate : startDate,
+    planPeriodEndDate   : endDate,
+    periodoPendientesRecorrido : key == 'pendiente' and pendientesShifted,
+    fechaLimite        : if (pendientesLimit != null and pendientesLimit < endDate) pendientesLimit else endDate
+}]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="LOG Plan Period" doc:id="sapi-plan-period-log-001"
+            message='#[output application/java --- "PLAN PERIOD | personId=" ++ ((vars.planPersonId default "") as String) ++ " | absenceTypeId=" ++ ((vars.planAbsenceTypeId default "") as String) ++ " | " ++ write(vars.planPeriod, "application/json", {indent: false})]' />
+    </sub-flow>
+
+    <!-- planBalances del colaborador (periodos de plan). Entrada: vars.planPersonId → vars.planBalancesResponse -->
+    <sub-flow name="load-plan-balances" doc:id="sapi-load-plan-balances-001">
+        <http:request method="GET" doc:name="GET Plan Balances" doc:id="sapi-plan-period-balances-001"
+            config-ref="HTTP_Request_Oracle"
+            path="/hcmRestApi/rest/rv:e31ba3cf-395e-4ece-aee4-a9b487c6c382/es/11.13.18.05:9/planBalances"
+            target="planBalancesResponse">
+            <http:query-params><![CDATA[#[output application/java
+---
+{
+    "finder": "findByCurrentDate;personId=" ++ ((vars.planPersonId default "") as String),
+    "onlyData": "true",
+    "orderBy": "planName",
+    "q": "planDisplayStatusFlag=true",
+    "limit": "25",
+    "offset": "0"
+}]]]></http:query-params>
+        </http:request>
+    </sub-flow>
+</mule>

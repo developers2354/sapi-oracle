@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        SAPI - GET /api/v1/employee/departments?personId={personId}&assignmentId={assignmentId}
+        Consulta los departamentos bajo la jerarquía del gerente en Oracle HCM.
+        Equivale a Op. 6 del servicio viejo (proc_estructuraGvHcm opcion=3).
+        Prepend de "TODOS LOS DEPARTAMENTOS" (id: -1) para filtros de UI.
+    -->
+    <flow name="get-departments-flow" doc:id="sapi-get-departments-001">
+
+        <!-- Sin listener: enrutado por APIKit → get:\employee\departments:sapi-oracle-config -->
+
+        <logger level="INFO" doc:name="Logger Inicio"
+            message='#["Executing | " ++ flow.name ++ " | personId=" ++ (attributes.queryParams.personId default "") ++ " | assignmentId=" ++ (attributes.queryParams.assignmentId default "")]' />
+
+        <set-variable variableName="personId"
+            value="#[attributes.queryParams.personId default '']"
+            doc:name="Set personId" doc:id="sapi-var-dept-personid-001" />
+        <set-variable variableName="assignmentId"
+            value="#[attributes.queryParams.assignmentId default '']"
+            doc:name="Set assignmentId" doc:id="sapi-var-dept-assignid-001" />
+
+        <flow-ref doc:name="HCM Token" doc:id="sapi-dept-hcm-token-001" name="get-hcm-jwt" />
+
+        <try doc:name="Try Oracle Call" doc:id="sapi-try-departments-001">
+            <http:request
+                method="GET"
+                doc:name="GET allReportsDepartments Oracle"
+                doc:id="sapi-oracle-departments-001"
+                config-ref="HTTP_Request_Oracle"
+                path="/hcmRestApi/resources/11.13.18.05/publicWorkers/{personId}/child/assignments/{assignmentId}/child/allReportsDepartments">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Rest-Framework-version": "4"
+}]]]></http:headers>
+                <http:uri-params><![CDATA[#[output application/java
+---
+{
+    "personId"     : vars.personId,
+    "assignmentId" : vars.assignmentId
+}]]]></http:uri-params>
+                <http:query-params><![CDATA[#[output application/java
+---
+{
+    "fields"       : "DepartmentId,Name",
+    "limit"        : "100",
+    "onlyData"     : "true",
+    "orderBy"      : "WorkerCount:desc,Name",
+    "totalResults" : "false"
+}]]]></http:query-params>
+            </http:request>
+            <error-handler>
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                    <!-- Descompresión gzip + log + response centralizados en handler global de sapi-oracle-main -->
+                    <set-variable variableName="oracleRawStream"      value="#[error.errorMessage.payload]" doc:name="Save Oracle Error Stream" />
+                    <set-variable variableName="oracleHttpStatus"     value="#[error.errorType.identifier]" doc:name="Save Oracle HTTP Status" />
+                    <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save Oracle Error Description" />
+                    <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#[error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to Oracle: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Oracle request timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <ee:transform doc:name="Format Departments Response" doc:id="sapi-transform-departments-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+[{"nom_centro": "TODOS LOS DEPARTAMENTOS", "num_centro": "-1"}]
+++ (payload.items default [] map (item) -> {
+    "nom_centro" : item.Name as String default "",
+    "num_centro" : item.DepartmentId as String default "0"
+})]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="Logger Response"
+            doc:id="sapi-logger-departments-001"
+            message='#["Departments Response -> " ++ (sizeOf(payload) as String) ++ " registros (incluyendo TODOS)"]' />
+    </flow>
+
+</mule>

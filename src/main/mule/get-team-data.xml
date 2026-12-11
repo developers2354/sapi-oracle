@@ -1,0 +1,265 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        SAPI - GET /api/v1/team/data?managerId=X&month=M&year=Y&personId=P&status=S
+        Consulta Oracle BI Publisher (SOAP) con un solo query SQL para obtener:
+          - Ausencias del equipo (filtros opcionales: mes/año, persona, estatus)
+          - Nombre y número de empleado
+          - Foto de perfil (per_images)
+        Reemplaza patrón N+1: direct-reports → parallel(schedule + employee) por empleado.
+        Performance: 1 query SOAP (~3-5s) vs N*2 REST calls (~15-25s para 10 empleados).
+        Data Model: Team-day_DM  |  Report: Team-day_REP
+    -->
+    <flow name="get-team-data-flow" doc:id="sapi-get-team-data-001">
+
+        <!-- Sin listener: enrutado por APIKit → get:\team\data:sapi-oracle-config -->
+
+        <logger level="INFO" doc:name="Logger Inicio"
+            message='#["Executing | " ++ flow.name ++ " | managerId=" ++ (attributes.queryParams.managerId default (attributes.queryParams.p_manager_id default "")) ++ " | month=" ++ (attributes.queryParams.month default (attributes.queryParams.p_mes default "")) ++ " | year=" ++ (attributes.queryParams.year default (attributes.queryParams.p_anio default "")) ++ " | limit=" ++ (attributes.queryParams.limit default (attributes.queryParams.p_limit default "25")) ++ " | offset=" ++ (attributes.queryParams.offset default (attributes.queryParams.p_offset default "0"))]' />
+
+        <set-variable variableName="startDate" value="#[(now() as DateTime)]"
+            doc:name="Set Start Date" doc:id="sapi-var-td-start-001" />
+
+        <!-- Guardar parámetros en variables — soporta ambos nombres para compatibilidad -->
+        <!-- managerId | p_manager_id -->
+        <set-variable variableName="managerId"
+            value="#[attributes.queryParams.managerId default (attributes.queryParams.p_manager_id default '')]"
+            doc:name="Set managerId" doc:id="sapi-var-td-mgr-001" />
+        <!-- departmentId | p_department_id -->
+        <set-variable value="#[attributes.queryParams.departmentId default (attributes.queryParams.p_department_id default '')]"
+            doc:name="Set departmentId" doc:id="8ca9992c-d5d6-4c0f-89c1-f5eaf5194575" variableName="departmentId"/>
+        <!-- month | p_mes -->
+        <set-variable variableName="month"
+            value="#[attributes.queryParams.month default (attributes.queryParams.p_mes default '')]"
+            doc:name="Set month" doc:id="sapi-var-td-month-001" />
+        <!-- year | p_anio -->
+        <set-variable variableName="year"
+            value="#[attributes.queryParams.year default (attributes.queryParams.p_anio default '')]"
+            doc:name="Set year" doc:id="sapi-var-td-year-001" />
+        <set-variable variableName="personId" value="#[attributes.queryParams.personId default '']"
+            doc:name="Set personId" doc:id="sapi-var-td-pid-001" />
+        <set-variable variableName="status" value="#[attributes.queryParams.status default '']"
+            doc:name="Set status" doc:id="sapi-var-td-status-001" />
+        <!-- query | p_query → búsqueda por nombre o número de empleado -->
+        <set-variable variableName="query"
+            value="#[attributes.queryParams.query default (attributes.queryParams.p_query default '')]"
+            doc:name="Set query" doc:id="sapi-var-td-query-001" />
+        <!-- limit | p_limit -->
+        <set-variable variableName="limit"
+            value="#[attributes.queryParams.limit default (attributes.queryParams.p_limit default '25')]"
+            doc:name="Set limit" doc:id="sapi-var-td-limit-001" />
+        <!-- offset | p_offset -->
+        <set-variable variableName="offset"
+            value="#[attributes.queryParams.offset default (attributes.queryParams.p_offset default '0')]"
+            doc:name="Set offset" doc:id="sapi-var-td-offset-001" />
+
+        <!-- Basic Auth para BI Publisher PublicReportService -->
+        <set-variable variableName="token" doc:name="Set BIP Basic Auth" doc:id="sapi-td-auth-001"
+            value="#[%dw 2.0&#10;output application/java&#10;import toBase64 from dw::core::Binaries&#10;---&#10;'Basic ' ++ toBase64((p('bip.user') ++ ':' ++ p('bip.password')) as Binary)]" />
+
+        <!-- Construir SOAP envelope para BI Publisher runReport -->
+        <ee:transform doc:name="Build SOAP Request" doc:id="sapi-td-build-soap-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/xml writeDeclaration=true
+ns soapenv http://schemas.xmlsoap.org/soap/envelope/
+ns pub http://xmlns.oracle.com/oxp/service/PublicReportService
+
+var reportPath = p('bip.report.teamday.path') default "/Custom/Integraciones_OCloud/Ausencias/Team-day_REP.xdo"
+
+var reportParams = [
+	{n: "p_department_id", v: vars.departmentId},
+    {n: "p_manager_id", v: vars.managerId},
+    {n: "p_offset",     v: vars.offset},
+    {n: "p_limit",      v: vars.limit}
+] ++ (if (vars.month != "" and vars.month != null)
+        [{n: "p_mes", v: vars.month}] else [])
+  ++ (if (vars.year != "" and vars.year != null)
+        [{n: "p_anio", v: vars.year}] else [])
+  ++ (if (vars.personId != "" and vars.personId != null)
+        [{n: "p_person_id", v: vars.personId}] else [])
+  ++ (if (vars.status != "" and vars.status != null)
+        [{n: "p_status", v: vars.status}] else [])
+  ++ (if (vars.query != "" and vars.query != null)
+        [{n: "p_query", v: vars.query}] else [])
+---
+{
+    soapenv#Envelope: {
+        soapenv#Header: null,
+        soapenv#Body: {
+            pub#runReport: {
+                pub#reportRequest: {
+                    pub#attributeFormat: "xml",
+                    pub#parameterNameValues: {
+                        (reportParams map (item) -> pub#item: {
+                            pub#name: item.n,
+                            pub#values: { pub#item: item.v }
+                        })
+                    },
+                    pub#reportAbsolutePath: reportPath
+                },
+                pub#userID: p('bip.user') default '',
+                pub#password: p('bip.password') default ''
+            }
+        }
+    }
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <!-- Tiempo inicio llamada a BI Publisher -->
+        <set-variable variableName="startBipCall" value="#[(now() as DateTime)]"
+            doc:name="Set startBipCall" doc:id="sapi-var-td-start-bip-001" />
+
+        <!-- Llamar a BI Publisher SOAP -->
+        <try doc:name="Try BI Publisher" doc:id="sapi-try-td-bip-001">
+            <http:request
+                method="POST"
+                doc:name="POST BI Publisher SOAP"
+                doc:id="sapi-oracle-td-bip-001"
+                config-ref="HTTP_Request_Oracle"
+                path="/xmlpserver/services/PublicReportService"
+                target="bipResponse">
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Content-Type" : "text/xml;charset=UTF-8",
+    "SOAPAction"   : ""
+}]]]></http:headers>
+            </http:request>
+            <error-handler>
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                    <!-- Descompresión + log + response centralizados en handler global de sapi-oracle-main -->
+                    <set-variable variableName="oracleRawStream"      value="#[error.errorMessage.payload]" doc:name="Save BIP Error Stream" />
+                    <set-variable variableName="oracleHttpStatus"     value="#[error.errorType.identifier]" doc:name="Save BIP HTTP Status" />
+                    <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save BIP Error Description" />
+                    <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#[error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to BI Publisher: ' ++ error.description]" />
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['BI Publisher request timed out: ' ++ error.description]" />
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <!-- Log tiempo de llamada a BI Publisher (Oracle HCM) -->
+        <logger level="INFO" doc:name="LOG Tiempo BIP Call"
+            doc:id="sapi-log-td-bip-time-001"
+            message='#[%dw 2.0
+output application/java
+var bipMs = ((now() as DateTime) - vars.startBipCall) as Number {unit: "milliseconds"}
+var param = if (vars.managerId != "" and vars.managerId != null) "managerId=" ++ vars.managerId
+            else "departmentId=" ++ vars.departmentId
+---
+"[TIMING] " ++ flow.name ++ " | Oracle BI Publisher call | " ++ param ++ " | tiempo=" ++ bipMs as String ++ "ms"]' />
+
+        <!-- Tiempo inicio procesamiento de datos -->
+        <set-variable variableName="startProcessing" value="#[(now() as DateTime)]"
+            doc:name="Set startProcessing" doc:id="sapi-var-td-start-proc-001" />
+
+        <!-- Parsear respuesta SOAP: extraer reportBytes base64 → decodificar → XML → JSON -->
+        <ee:transform doc:name="Parse BIP Response" doc:id="sapi-td-parse-bip-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+import fromBase64 from dw::core::Binaries
+ns soap http://schemas.xmlsoap.org/soap/envelope/
+ns pub http://xmlns.oracle.com/oxp/service/PublicReportService
+
+// Extraer reportBytes del SOAP response
+var reportBytesRaw = vars.bipResponse.soap#Envelope.soap#Body
+    .pub#runReportResponse.pub#runReportReturn.pub#reportBytes as String default ""
+
+// Decodificar base64 → XML del reporte
+var reportXml = if (reportBytesRaw != "")
+    read(fromBase64(reportBytesRaw), "application/xml")
+    else {ROWSET: {}}
+
+// Filas del XML de BI Publisher (usar *ROW para tomar todas las ocurrencias)
+var rows = reportXml.ROWSET.*ROW default []
+var rowList =
+    if (rows is Array) rows
+    else if (rows == null) []
+    else [rows]
+var validRows = rowList filter ($.EMPLEADO_ID != null)
+
+// Paginación
+var limitVal  = vars.limit  as Number default 25
+var offsetVal = vars.offset as Number default 0
+
+var empleados = validRows map (row) -> do {
+    var alertaRaw      = row.COLOR_LETRA_PENDIENTE as String default ""
+    var alertaNorm     = upper(alertaRaw replace /\s+/ with "")
+    var isPending      = alertaNorm == "#FFFF00" or alertaNorm == "FFFF00"
+    var empalmadoRaw   = row.COLOR_EMPALMADO as String default ""
+    var isEmpalmado    = empalmadoRaw != "" and empalmadoRaw != null
+    var assignmentIdRaw = row.ASSIGNMENT_ID as String default ""
+    var nomEstatusRaw    = row.NOM_ESTATUS as String default ""
+    var legalEntityIdRaw = row.LEGAL_ENTITY_ID as String default ""
+    var categoryRaw      = row.EMPLOYEE_CATEGORY as String default ""
+    var categoryLabel    =
+        if (categoryRaw == "GCP_TRAB") "Trabajadores"
+        else if (categoryRaw == "GCP_DIR") "Directivos"
+        else categoryRaw
+    ---
+    {
+        personId: row.EMPLEADO_ID as String default "",
+        displayName: upper(row.NOMBRE_EMPLEADO as String default ""),
+        workerNumber: row.WORKER_NUMBER as String default "",
+        tienePendientes: isPending,
+        colorLetra: if (alertaRaw != "") alertaRaw else null,
+        colorEmpalmado: if (isEmpalmado) empalmadoRaw else null,
+        assignmentId: if (assignmentIdRaw != "") assignmentIdRaw else null,
+        assignmentNumber: row.ASSIGNMENT_NUMBER as String default "",
+        nomEstatus: if (nomEstatusRaw != "") nomEstatusRaw else null,
+        legalEntityId: if (legalEntityIdRaw != "") legalEntityIdRaw else null,
+        employeeCategory: categoryLabel
+    }
+}
+---
+{
+    data: {
+        response: empleados
+    },
+    meta: {
+        status: "SUCCESS",
+        limit: limitVal,
+        offset: offsetVal,
+        count: sizeOf(empleados),
+        time_elapsed: ((now() as DateTime) - vars.startDate) as Number {unit: "milliseconds"} as String ++ "ms",
+        id_transaction: "vacaciones_v1_" ++ (correlationId as String default "")
+    }
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+        <remove-variable variableName="bipResponse" doc:name="Liberar sobre SOAP" doc:id="sapi-team-data-free-soap-001" />
+        <remove-variable variableName="bipMessage" doc:name="Liberar respuesta BIP" doc:id="sapi-team-data-free-msg-001" />
+
+        <!-- Log tiempo de procesamiento de datos (DataWeave transform) -->
+        <logger level="INFO" doc:name="LOG Tiempo Procesamiento"
+            doc:id="sapi-log-td-proc-time-001"
+            message='#[%dw 2.0
+output application/java
+var procMs = ((now() as DateTime) - vars.startProcessing) as Number {unit: "milliseconds"}
+var totalMs = ((now() as DateTime) - vars.startDate) as Number {unit: "milliseconds"}
+var param = if (vars.managerId != "" and vars.managerId != null) "managerId=" ++ vars.managerId
+            else "departmentId=" ++ vars.departmentId
+---
+"[TIMING] " ++ flow.name ++ " | DataWeave processing | " ++ param ++ " | empleados=" ++ (sizeOf(payload.data.response default []) as String) ++ " | procesamiento=" ++ procMs as String ++ "ms | total_sapi=" ++ totalMs as String ++ "ms"]' />
+
+        <logger level="INFO" doc:name="Logger Response"
+            doc:id="sapi-logger-td-001"
+            message='#["Team Data Response -> " ++ (sizeOf(payload.data.response default []) as String) ++ " empleados"]' />
+    </flow>
+
+</mule>

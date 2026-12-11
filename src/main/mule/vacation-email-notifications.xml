@@ -1,0 +1,272 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd">
+
+    <!-- Resuelve nombre/correo con el recurso recomendado publicWorkers. -->
+    <sub-flow name="resolve-public-worker-email-contact" doc:id="sapi-oracle-email-contact-001">
+        <set-variable variableName="publicWorkerEmailResponse" value="#[{items: []}]" doc:name="Default Public Worker" doc:id="sapi-oracle-email-contact-default-001" />
+        <try doc:name="Try Public Worker" doc:id="sapi-oracle-email-contact-try-001">
+            <http:request method="GET" config-ref="HTTP_Request_Oracle"
+                path="/hcmRestApi/resources/11.13.18.05/publicWorkers"
+                doc:name="GET publicWorkers" doc:id="sapi-oracle-email-contact-http-001">
+                <http:headers><![CDATA[#[output application/java --- {
+    "Rest-Framework-version": "4",
+    "Accept": "application/json",
+    "Accept-Encoding": "identity"
+}]]]></http:headers>
+                <http:query-params><![CDATA[#[output application/java --- {
+    q: "PersonId=" ++ ((vars.emailRecipientPersonId default "") as String),
+    fields: "PersonId,DisplayName,Username,WorkEmail",
+    onlyData: "true"
+}]]]></http:query-params>
+            </http:request>
+            <set-variable variableName="publicWorkerEmailResponse" value="#[payload]" doc:name="Capture Public Worker" doc:id="sapi-oracle-email-contact-capture-001" />
+            <error-handler>
+                <on-error-continue type="ANY" doc:name="Ignore Contact Lookup Error" doc:id="sapi-oracle-email-contact-error-001">
+                    <set-variable variableName="publicWorkerEmailResponse" value="#[{items: []}]" doc:name="Keep Empty Contact" doc:id="sapi-oracle-email-contact-empty-001" />
+                    <logger level="WARN" doc:name="Contact Lookup Warning" doc:id="sapi-oracle-email-contact-warn-001"
+                        message="#['EMAIL CONTACT WARN | publicWorkers no disponible | personId=' ++ ((vars.emailRecipientPersonId default '?') as String)]" />
+                </on-error-continue>
+            </error-handler>
+        </try>
+        <logger level="INFO" doc:name="Public Worker Contact Result" doc:id="sapi-oracle-email-contact-result-001"
+            message='#[%dw 2.0
+output application/java
+---
+"EMAIL CONTACT | personId=" ++ ((vars.emailRecipientPersonId default "?") as String)
+ ++ " | items=" ++ (sizeOf(vars.publicWorkerEmailResponse.items default []) as String)
+ ++ " | hasWorkEmail=" ++ ((not isEmpty((vars.publicWorkerEmailResponse.items[0].WorkEmail default "") as String)) as String)]' />
+        <ee:transform doc:name="Validate Public Worker Email" doc:id="sapi-oracle-email-contact-map-001">
+            <ee:variables>
+                <ee:set-variable variableName="emailContact"><![CDATA[%dw 2.0
+output application/java
+var contact = vars.publicWorkerEmailResponse.items[0] default {}
+var email = trim((contact.WorkEmail default "") as String)
+var validFormat = email matches /^[^@\s]+@[^@\s]+\.[^@\s]+$/
+var noInbox = email matches /^[A-Za-z][0-9]{8}@.*$/
+---
+{
+    PersonId: contact.PersonId default vars.emailRecipientPersonId default null,
+    DisplayName: trim((contact.DisplayName default "") as String),
+    Username: contact.Username default null,
+    WorkEmail: email,
+    canSendEmail: validFormat and not noInbox
+}]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+    </sub-flow>
+
+    <!-- Obtiene el jefe directo de la asignación de un colaborador. -->
+    <sub-flow name="resolve-line-manager-id" doc:id="sapi-oracle-line-manager-001">
+        <set-variable variableName="resolvedManagerId" value="#[null]" doc:name="Default Manager ID" doc:id="sapi-oracle-line-manager-default-001" />
+        <try doc:name="Try Resolve Line Manager" doc:id="sapi-oracle-line-manager-try-001">
+            <http:request method="GET" config-ref="HTTP_Request_Oracle"
+                path="#['/hcmRestApi/resources/11.13.18.05/publicWorkers/' ++ ((vars.managerEmployeePersonId default '0') as String) ++ '/child/assignments/' ++ ((vars.managerEmployeeAssignmentId default '0') as String) ++ '/child/managers']"
+                target="lineManagerResponse" doc:name="GET Assignment Managers" doc:id="sapi-oracle-line-manager-http-001">
+                <http:headers><![CDATA[#[output application/java --- {
+    "Rest-Framework-version": "4",
+    "Accept": "application/json",
+    "Accept-Encoding": "identity"
+}]]]></http:headers>
+                <http:query-params><![CDATA[#[output application/java --- {
+    fields: "ManagerPersonId,DisplayName,ManagerType,ManagerTypeMeaning",
+    onlyData: "true"
+}]]]></http:query-params>
+            </http:request>
+            <set-variable variableName="resolvedManagerId" doc:name="Select Line Manager" doc:id="sapi-oracle-line-manager-select-001" value='#[%dw 2.0
+output application/java
+var managers = vars.lineManagerResponse.items default []
+var lineManagers = managers filter ((manager) -> do {
+    var managerType = upper(((manager.ManagerType default "") as String) ++ " " ++ ((manager.ManagerTypeMeaning default "") as String))
+    ---
+    managerType contains "LINE" or managerType contains "LÍNEA" or managerType contains "LINEA"
+})
+var selected = lineManagers[0] default managers[0] default {}
+---
+selected.ManagerPersonId default selected.ManagerId default null]' />
+            <error-handler>
+                <on-error-continue type="ANY" doc:name="Ignore Manager Lookup Error" doc:id="sapi-oracle-line-manager-error-001">
+                    <set-variable variableName="resolvedManagerId" value="#[null]" doc:name="Keep Manager Empty" doc:id="sapi-oracle-line-manager-empty-001" />
+                    <logger level="WARN" doc:name="Manager Lookup Warning" doc:id="sapi-oracle-line-manager-warn-001"
+                        message="#['NOTIFICATION WARN | no se pudo resolver jefe directo | employeePersonId=' ++ ((vars.managerEmployeePersonId default '?') as String)]" />
+                </on-error-continue>
+            </error-handler>
+        </try>
+    </sub-flow>
+
+    <!--
+        Destinatarios de "nueva solicitud" / cancelación.
+        Entrada: vars.notificationManagerId (jefe directo, N+1) y, opcional,
+                 vars.notificationRequesterPersonId (quien pidió las vacaciones).
+        RF27: si el solicitante es SUPLENTE ACTIVO de su propio jefe directo, la notificación se
+              escala al jefe de ese jefe (N+2). Si no, se notifica a los suplentes activos del
+              jefe (sin incluir nunca al propio solicitante) o, si no hay, al jefe directo.
+    -->
+    <sub-flow name="resolve-manager-notification-recipients" doc:id="sapi-oracle-manager-recipients-001">
+        <set-variable variableName="notificationRecipientIds"
+            value="#[if (vars.notificationManagerId != null and not isEmpty((vars.notificationManagerId as String))) [vars.notificationManagerId as String] else []]"
+            doc:name="Default Recipient to Manager" doc:id="sapi-oracle-manager-recipients-default-001" />
+        <set-variable variableName="notificationEscalated" value="#[false]" doc:name="Init Escalated" doc:id="sapi-oracle-rf27-init-001" />
+
+        <choice doc:name="¿Solicitante suplente de su jefe? (RF27)" doc:id="sapi-oracle-rf27-choice-001">
+            <when expression="#[not isEmpty((vars.notificationRequesterPersonId default '') as String) and not isEmpty((vars.notificationManagerId default '') as String)]">
+                <try doc:name="Try RF27" doc:id="sapi-oracle-rf27-try-001">
+                    <db:select config-ref="PostgreSQL_Config" target="rf27Check" doc:name="¿Suplencia activa?" doc:id="sapi-oracle-rf27-db-001">
+                        <db:sql><![CDATA[SELECT COUNT(*) AS total
+FROM usuarios_suplentes
+WHERE person_id = :requester
+  AND person_id_gerente = :managerId
+  AND status = TRUE
+  AND fecha_alta <= (now() AT TIME ZONE 'America/Mexico_City')::date
+  AND (fecha_fin IS NULL OR fecha_fin >= (now() AT TIME ZONE 'America/Mexico_City')::date)]]></db:sql>
+                        <db:input-parameters><![CDATA[#[output application/java --- {
+    requester: (vars.notificationRequesterPersonId default "") as String,
+    managerId: (vars.notificationManagerId default "") as String
+}]]]></db:input-parameters>
+                    </db:select>
+                    <choice doc:name="¿Escalar a N+2?" doc:id="sapi-oracle-rf27-escalate-choice-001">
+                        <when expression="#[((vars.rf27Check[0].total default 0) as Number) &gt; 0]">
+                            <!-- Asignación del jefe (N+1) para obtener su propio jefe (N+2) -->
+                            <http:request method="GET" config-ref="HTTP_Request_Oracle" target="rf27ManagerAssignments"
+                                path="#['/hcmRestApi/resources/11.13.18.05/publicWorkers/' ++ (vars.notificationManagerId as String) ++ '/child/assignments']"
+                                doc:name="GET Asignación del N+1" doc:id="sapi-oracle-rf27-asg-001">
+                                <http:headers><![CDATA[#[output application/java --- { "Rest-Framework-version": "4" }]]]></http:headers>
+                                <http:query-params><![CDATA[#[output application/java --- { fields: "AssignmentId", onlyData: "true", limit: "5" }]]]></http:query-params>
+                            </http:request>
+                            <set-variable variableName="managerEmployeePersonId" value="#[vars.notificationManagerId as String]" doc:name="N+1 personId" doc:id="sapi-oracle-rf27-n1p-001" />
+                            <set-variable variableName="managerEmployeeAssignmentId" value="#[((vars.rf27ManagerAssignments.items default [])[0].AssignmentId default '0') as String]" doc:name="N+1 assignmentId" doc:id="sapi-oracle-rf27-n1a-001" />
+                            <flow-ref name="resolve-line-manager-id" doc:name="Resolver N+2" doc:id="sapi-oracle-rf27-n2-001" />
+                            <choice doc:name="¿Hay N+2?" doc:id="sapi-oracle-rf27-n2-choice-001">
+                                <when expression="#[vars.resolvedManagerId != null and not isEmpty((vars.resolvedManagerId as String))]">
+                                    <set-variable variableName="notificationRecipientIds" value="#[[vars.resolvedManagerId as String]]" doc:name="Notificar al N+2" doc:id="sapi-oracle-rf27-n2-set-001" />
+                                    <set-variable variableName="notificationEscalated" value="#[true]" doc:name="Escalated" doc:id="sapi-oracle-rf27-flag-001" />
+                                    <logger level="INFO" doc:name="Log RF27" doc:id="sapi-oracle-rf27-log-001"
+                                        message='#[output application/java --- "RF27 | solicitante suplente de su jefe | solicitante=" ++ (vars.notificationRequesterPersonId as String) ++ " | N+1=" ++ (vars.notificationManagerId as String) ++ " | se escala a N+2=" ++ (vars.resolvedManagerId as String)]' />
+                                </when>
+                            </choice>
+                        </when>
+                    </choice>
+                    <error-handler>
+                        <on-error-continue type="ANY" doc:name="Sin escalamiento" doc:id="sapi-oracle-rf27-err-001">
+                            <logger level="WARN" doc:id="sapi-oracle-rf27-warn-001"
+                                message='#[output application/java --- "RF27 WARN | no se pudo evaluar el escalamiento; se usa el ruteo normal | " ++ (error.description default "")]' />
+                        </on-error-continue>
+                    </error-handler>
+                </try>
+            </when>
+        </choice>
+
+        <choice doc:name="¿Ruteo normal?" doc:id="sapi-oracle-recipients-normal-001">
+            <when expression="#[not vars.notificationEscalated]">
+                <try doc:name="Try Active Substitutes" doc:id="sapi-oracle-manager-recipients-try-001">
+                    <db:select config-ref="PostgreSQL_Config" target="activeSubstitutes" doc:name="SELECT Active Substitutes" doc:id="sapi-oracle-manager-recipients-db-001">
+                        <db:sql><![CDATA[SELECT DISTINCT person_id
+FROM usuarios_suplentes
+WHERE person_id_gerente = :managerId
+  AND status = TRUE
+  AND (fecha_fin IS NULL OR fecha_fin >= CURRENT_DATE)
+  AND person_id IS NOT NULL
+ORDER BY person_id]]></db:sql>
+                        <db:input-parameters><![CDATA[#[output application/java --- {
+    managerId: (vars.notificationManagerId default "") as String
+}]]]></db:input-parameters>
+                    </db:select>
+                    <set-variable variableName="notificationRecipientIds" doc:name="Prefer Active Substitutes" doc:id="sapi-oracle-manager-recipients-map-001" value='#[%dw 2.0
+output application/java
+var requester = (vars.notificationRequesterPersonId default "") as String
+var substituteIds = ((vars.activeSubstitutes default []) map ((item) -> (item.person_id default "") as String)) filter ((id) -> not isEmpty(id) and id != requester)
+---
+if (not isEmpty(substituteIds)) substituteIds distinctBy $ else if (vars.notificationManagerId != null and not isEmpty((vars.notificationManagerId as String))) [(vars.notificationManagerId as String)] else []]' />
+                    <error-handler>
+                        <on-error-continue type="ANY" doc:name="Fallback to Manager" doc:id="sapi-oracle-manager-recipients-error-001">
+                            <set-variable variableName="notificationRecipientIds"
+                                value="#[if (vars.notificationManagerId != null and not isEmpty((vars.notificationManagerId as String))) [vars.notificationManagerId as String] else []]"
+                                doc:name="Use Direct Manager" doc:id="sapi-oracle-manager-recipients-manager-001" />
+                            <logger level="WARN" doc:name="Substitute Lookup Warning" doc:id="sapi-oracle-manager-recipients-warn-001"
+                                message="#['NOTIFICATION WARN | no se pudieron consultar suplentes; se usará el jefe directo | managerId=' ++ ((vars.notificationManagerId default '?') as String)]" />
+                        </on-error-continue>
+                    </error-handler>
+                </try>
+            </when>
+        </choice>
+    </sub-flow>
+
+    <!-- Consulta contacto elegible y entrega el evento al endpoint SMTP asíncrono. -->
+    <sub-flow name="dispatch-vacation-email-notification" doc:id="sapi-oracle-dispatch-email-001">
+        <flow-ref name="resolve-public-worker-email-contact" doc:name="Resolve Recipient Contact" doc:id="sapi-oracle-dispatch-email-contact-001" />
+        <choice doc:name="Eligible Recipient Email" doc:id="sapi-oracle-dispatch-email-choice-001">
+            <when expression="#[
+                (vars.emailContact.canSendEmail default false)
+                and (
+                    (['VACATION_APPROVED', 'VACATION_REJECTED'] contains ((vars.emailEventType default '') as String))
+                    or not isEmpty(((vars.emailVacation.employeeName default '') as String))
+                )
+            ]">
+                <try doc:name="Try Dispatch Email Event" doc:id="sapi-oracle-dispatch-email-try-001">
+                    <http:request method="POST" config-ref="HTTP_Request_SAPI_Vacaciones" path="/email-notifications"
+                        target="emailNotificationResponse" doc:name="POST Email Notification" doc:id="sapi-oracle-dispatch-email-http-001">
+                        <http:body><![CDATA[#[%dw 2.0
+import try from dw::Runtime
+output application/json
+fun text(value) = trim((value default "") as String)
+fun formatDate(value) = do {
+    var raw = text(value)
+    var datePart = if (sizeOf(raw) >= 10) raw[0 to 9] else raw
+    ---
+    if (isEmpty(raw)) ""
+    else if (raw contains "/") raw
+    else (try(() -> ((datePart as Date {format: "yyyy-MM-dd"}) as String {format: "dd/MM/yyyy"})).result) default raw
+}
+fun formatDays(value) = do {
+    var numberValue = (try(() -> value as Number).result) default 0
+    ---
+    numberValue as String {format: "0.##"}
+}
+var vacation = vars.emailVacation default {}
+---
+{
+    eventId: (vars.emailEventId default ((vars.emailEventType default "VACATION") ++ "-" ++ (vars.emailAbsenceId default ""))) as String,
+    eventType: vars.emailEventType,
+    absenceId: (vars.emailAbsenceId default "") as String,
+    recipient: {
+        personId: (vars.emailContact.PersonId default vars.emailRecipientPersonId default "") as String,
+        name: vars.emailContact.DisplayName default "",
+        email: vars.emailContact.WorkEmail default ""
+    },
+    vacation: {
+        employeeName:
+            if (not isEmpty(text(vacation.employeeName))) vacation.employeeName
+            else if (["VACATION_APPROVED", "VACATION_REJECTED"] contains ((vars.emailEventType default "") as String)) vars.emailContact.DisplayName default ""
+            else "",
+        startDate: formatDate(vacation.startDate),
+        endDate: formatDate(vacation.endDate),
+        totalDays: formatDays(vacation.totalDays),
+        comments: vacation.comments default null,
+        previousStatus: vacation.previousStatus default null
+    }
+}]]]></http:body>
+                        <http:headers><![CDATA[#[output application/java --- {"Content-Type": "application/json"}]]]></http:headers>
+                    </http:request>
+                    <error-handler>
+                        <on-error-continue type="ANY" doc:name="Ignore Email Dispatch Error" doc:id="sapi-oracle-dispatch-email-error-001">
+                            <logger level="WARN" doc:name="Email Dispatch Warning" doc:id="sapi-oracle-dispatch-email-warn-001"
+                                message="#['EMAIL DISPATCH WARN | eventId=' ++ ((vars.emailEventId default '?') as String) ++ ' | se conservan PostgreSQL y push']" />
+                        </on-error-continue>
+                    </error-handler>
+                </try>
+            </when>
+            <otherwise>
+                <logger level="INFO" doc:name="Skip Ineligible Email" doc:id="sapi-oracle-dispatch-email-skip-001"
+                    message="#['EMAIL SKIPPED | eventId=' ++ ((vars.emailEventId default '?') as String) ++ ' | destinatario sin correo elegible']" />
+            </otherwise>
+        </choice>
+    </sub-flow>
+</mule>

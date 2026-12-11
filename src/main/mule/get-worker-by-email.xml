@@ -1,0 +1,161 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!--
+        SAPI - GET /api/v1/workers/by-email?email=usuario@coppel.com
+        Resuelve la identidad del usuario del portal (Fase 2, permisos): correo del token
+        de Entra ID (upn) → PersonNumber (número de empleado) en Oracle HCM publicWorkers.
+
+        Intenta en orden: WorkEmail='<email>' y, si no hay resultado, Username='<email>'.
+        Respuesta 200:
+          { "found": true,  "personId": "...", "personNumber": "90000001", "displayName": "...", "workEmail": "...", "matchedBy": "WorkEmail" }
+          { "found": false, "email": "..." }
+    -->
+    <flow name="get-worker-by-email-flow" doc:id="sapi-worker-email-flow-001">
+        <set-variable variableName="startWorkerEmailFlow" value="#[(now() as DateTime)]" doc:name="Set start" doc:id="sapi-worker-email-start-001" />
+        <set-variable variableName="workerEmail" value="#[lower(trim(attributes.queryParams.email default ''))]" doc:name="Set workerEmail" doc:id="sapi-worker-email-var-001" />
+
+        <choice doc:name="email válido?" doc:id="sapi-worker-email-choice-001">
+            <when expression="#[!(vars.workerEmail matches /^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$/)]">
+                <raise-error type="APP:BAD_REQUEST" description="email es obligatorio y debe tener formato de correo." />
+            </when>
+        </choice>
+
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-worker-email-log-001"
+            message='#["Executing | " ++ flow.name ++ " | email=" ++ vars.workerEmail]' />
+
+        <flow-ref name="get-hcm-jwt" doc:name="HCM Token" doc:id="sapi-worker-email-token-001" />
+
+        <set-variable variableName="workerMatch" value="#[null]" doc:name="Init workerMatch" doc:id="sapi-worker-email-init-001" />
+
+        <foreach collection="#[['WorkEmail', 'Username']]" doc:name="For Each Filter" doc:id="sapi-worker-email-foreach-001">
+            <choice doc:name="Aún sin resultado?" doc:id="sapi-worker-email-pending-001">
+                <when expression="#[vars.workerMatch == null]">
+                    <set-variable variableName="workerFilterField" value="#[payload]" doc:name="Set filter field" doc:id="sapi-worker-email-field-001" />
+                    <try doc:name="Try publicWorkers" doc:id="sapi-worker-email-try-001">
+                        <http:request method="GET" doc:name="GET publicWorkers" doc:id="sapi-worker-email-request-001"
+                            config-ref="HTTP_Request_Oracle"
+                            path="/hcmRestApi/resources/11.13.18.05/publicWorkers"
+                            target="workerLookup">
+                            <http:headers><![CDATA[#[output application/java
+---
+{ "Rest-Framework-version": "4" }]]]></http:headers>
+                            <http:query-params><![CDATA[#[output application/java
+---
+{
+    "q"            : vars.workerFilterField ++ "='" ++ vars.workerEmail ++ "'",
+    "fields"       : "PersonId,PersonNumber,DisplayName,WorkEmail",
+    "onlyData"     : "true",
+    "totalResults" : "false",
+    "limit"        : "2"
+}]]]></http:query-params>
+                        </http:request>
+                        <error-handler>
+                            <on-error-continue type="HTTP:BAD_REQUEST" doc:name="Filtro no soportado" doc:id="sapi-worker-email-err-400-001">
+                                <logger level="WARN" doc:id="sapi-worker-email-log-400-001"
+                                    message='#["WORKER BY EMAIL | filtro " ++ vars.workerFilterField ++ " no soportado por Oracle (400); se intenta el siguiente"]' />
+                                <set-variable variableName="workerLookup" value="#[{ items: [] }]" doc:name="Empty lookup" doc:id="sapi-worker-email-empty-001" />
+                            </on-error-continue>
+                            <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT']">
+                                <set-variable variableName="oracleRawStream"        value="#[error.errorMessage.payload]" doc:name="Save Oracle Error Stream" />
+                                <set-variable variableName="oracleHttpStatus"       value="#[error.errorType.identifier]" doc:name="Save Oracle HTTP Status" />
+                                <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save Oracle Error Description" />
+                                <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#[error.description]" />
+                            </on-error-propagate>
+                            <on-error-propagate type="HTTP:CONNECTIVITY">
+                                <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to Oracle: ' ++ error.description]" />
+                            </on-error-propagate>
+                            <on-error-propagate type="HTTP:TIMEOUT">
+                                <raise-error type="APP:TIMEOUT_ERROR" description="#['Oracle request timed out: ' ++ error.description]" />
+                            </on-error-propagate>
+                        </error-handler>
+                    </try>
+                    <set-variable variableName="workerMatch" doc:name="Set workerMatch" doc:id="sapi-worker-email-match-001"
+                        value="#[%dw 2.0
+output application/java
+var items = if (vars.workerLookup is Object) (vars.workerLookup.items default []) else []
+---
+if (sizeOf(items) == 1) items[0] ++ { matchedBy: vars.workerFilterField } else null]" />
+                    <choice doc:name="¿Ambiguo?" doc:id="sapi-worker-email-ambiguous-001">
+                        <when expression="#[vars.workerLookup is Object and sizeOf(vars.workerLookup.items default []) &gt; 1]">
+                            <logger level="WARN" doc:id="sapi-worker-email-log-amb-001"
+                                message='#["WORKER BY EMAIL | " ++ vars.workerFilterField ++ " devolvió más de un empleado para " ++ vars.workerEmail ++ "; se ignora por seguridad"]' />
+                        </when>
+                    </choice>
+                </when>
+            </choice>
+        </foreach>
+
+        <!-- Número de empleado (worker_number, el del token/Graph). Para las altas en HCM es distinto
+             del PersonNumber (100…); se busca por PersonId (indexado). Si Oracle no lo trae se usa el
+             PersonNumber (personas previas a HCM: ambos son iguales). -->
+        <set-variable variableName="workerNumberLookup" value="#[null]" doc:name="Init workerNumber" doc:id="sapi-worker-email-wn-init-001" />
+        <choice doc:name="¿Encontrado?" doc:id="sapi-worker-email-wn-choice-001">
+            <when expression="#[vars.workerMatch != null]">
+                <try doc:name="Try employmentInfo" doc:id="sapi-worker-email-wn-try-001">
+                    <http:request method="GET" doc:name="GET employmentInfo (WorkerNumber)" doc:id="sapi-worker-email-wn-req-001"
+                        config-ref="HTTP_Request_Oracle"
+                        path="/hcmRestApi/resources/11.13.18.05/employmentInfo"
+                        target="workerNumberLookup">
+                        <http:headers><![CDATA[#[output application/java
+---
+{ "Rest-Framework-version": "4" }]]]></http:headers>
+                        <http:query-params><![CDATA[#[output application/java
+---
+{
+    "q"            : "PersonId=" ++ (vars.workerMatch.PersonId as String),
+    "fields"       : "PersonId,WorkerNumber,DateStart",
+    "onlyData"     : "true",
+    "totalResults" : "false",
+    "limit"        : "10"
+}]]]></http:query-params>
+                    </http:request>
+                    <error-handler>
+                        <on-error-continue type="ANY" doc:name="Sin WorkerNumber" doc:id="sapi-worker-email-wn-err-001">
+                            <logger level="WARN" doc:id="sapi-worker-email-wn-log-001"
+                                message='#["WORKER BY EMAIL | no se pudo leer WorkerNumber (" ++ (error.description default "") ++ "); se usa PersonNumber"]' />
+                        </on-error-continue>
+                    </error-handler>
+                </try>
+            </when>
+        </choice>
+
+        <ee:transform doc:name="Format Response" doc:id="sapi-worker-email-transform-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var m = vars.workerMatch
+// Relación laboral más reciente con número de empleado
+var wn = ((if (vars.workerNumberLookup is Object) (vars.workerNumberLookup.items default []) else [])
+            filter (!isEmpty($.WorkerNumber default ''))
+            orderBy ($.DateStart default '')) [-1].WorkerNumber
+---
+if (m == null) { found: false, email: vars.workerEmail }
+else {
+    found        : true,
+    personId     : m.PersonId as String,
+    personNumber : m.PersonNumber as String,
+    workerNumber : (wn default m.PersonNumber) as String,
+    displayName  : m.DisplayName,
+    workEmail    : m.WorkEmail,
+    matchedBy    : m.matchedBy
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" doc:name="LOG Timing" doc:id="sapi-worker-email-timing-001"
+            message='#[%dw 2.0
+output application/java
+var totalMs = ((now() as DateTime) - vars.startWorkerEmailFlow) as Number {unit: "milliseconds"}
+---
+"[TIMING] " ++ flow.name ++ " | email=" ++ vars.workerEmail ++ " | found=" ++ (payload.found as String) ++ " | matchedBy=" ++ (payload.matchedBy default "-") ++ " | total=" ++ totalMs as String ++ "ms"]' />
+    </flow>
+
+</mule>

@@ -1,0 +1,157 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <flow name="get-vacation-balance-flow">
+
+        <set-variable variableName="startBalanceFlow" value="#[(now() as DateTime)]"
+            doc:name="Set startBalanceFlow" doc:id="sapi-var-bal-start-001" />
+
+        <set-variable variableName="requestBody" value="#[payload]" doc:name="Store Request" doc:id="sapi-balance-store-001" />
+
+        <logger level="INFO" message='#[%dw 2.0 output application/java --- "Executing | " ++ flow.name ++ " - Get Vacation Balance | absenceTypeId=" ++ (vars.requestBody.absenceTypeId default "?") ++ " | personId=" ++ (vars.requestBody.personId default "")]' />
+
+        <!-- Tiempo inicio token JWT -->
+        <set-variable variableName="startJwt" value="#[(now() as DateTime)]"
+            doc:name="Set startJwt" doc:id="sapi-var-bal-start-jwt-001" />
+
+        <flow-ref doc:name="HCM Token" doc:id="sapi-balance-token-001" name="get-hcm-jwt" />
+
+        <logger level="INFO" doc:name="LOG Tiempo JWT Balance"
+            doc:id="sapi-log-bal-jwt-time-001"
+            message='#[%dw 2.0
+output application/java
+var ms = ((now() as DateTime) - vars.startJwt) as Number {unit: "milliseconds"}
+---
+"[TIMING] " ++ flow.name ++ " | get-hcm-jwt (token OAuth) | absenceTypeId=" ++ (vars.requestBody.absenceTypeId default "?") ++ " | tiempo=" ++ ms as String ++ "ms"]' />
+
+        <!-- Tiempo inicio llamada Oracle HCM -->
+        <set-variable variableName="startOracleCall" value="#[(now() as DateTime)]"
+            doc:name="Set startOracleCall" doc:id="sapi-var-bal-start-oracle-001" />
+        
+        <try doc:name="Try" doc:id="fbb60489-ce1a-4fee-8dd9-f052b9d72444" >
+            <!-- Plan de HCM del tipo solicitado y fecha límite para usar sus días.
+                 Antes se tomaba el fin de periodo del primer plan de la lista. -->
+            <set-variable variableName="planPersonId" value="#[vars.requestBody.personId default '']" doc:name="Set planPersonId" doc:id="sapi-balance-plan-person-001" />
+            <set-variable variableName="planAbsenceTypeId" value="#[vars.requestBody.absenceTypeId default '']" doc:name="Set planAbsenceTypeId" doc:id="sapi-balance-plan-type-001" />
+            <set-variable variableName="planAbsenceTypeName" value="#[vars.requestBody.absenceTypeName default '']" doc:name="Set planAbsenceTypeName" doc:id="sapi-balance-plan-typename-001" />
+            <flow-ref name="resolve-vacation-plan-period" doc:name="Resolve Plan Period" doc:id="sapi-balance-plan-period-ref-001" />
+            <!-- El saldo se proyecta a la fecha límite: después de ella los días ya no se pueden usar -->
+			<set-variable variableName="planPeriodEndDate" value="#[vars.planPeriod.fechaLimite]" doc:name="Set planPeriodEndDate" doc:id="e729d3e5-e118-42b8-a66c-65825b865702" />
+            <choice doc:name="Days Still Valid?" doc:id="sapi-balance-choice-valid-001">
+                <when expression="#[((vars.planPeriod.fechaLimite default '9999-12-31') as String) &lt; ((now() as Date) as String {format: 'yyyy-MM-dd'})]">
+                    <!-- Pendientes del año pasado con más de 6 meses: ya no se pueden usar aunque HCM aún muestre saldo -->
+                    <logger level="INFO" doc:name="LOG Days Expired" doc:id="sapi-balance-log-expired-001"
+                        message='#[output application/java --- "Balance | absenceTypeId=" ++ (vars.requestBody.absenceTypeId default "?") ++ " | días vencidos el " ++ (vars.planPeriod.fechaLimite default "?") ++ " | se retorna days=0"]' />
+                    <set-payload value='#[output application/java --- { "result": { "projectedBalance": 0 } }]' doc:name="Expired Balance" doc:id="sapi-balance-expired-001" />
+                </when>
+                <otherwise>
+            <http:request method="POST" doc:name="Request Oracle Balance" doc:id="sapi-balance-req-001"
+                config-ref="HTTP_Request_Oracle" 
+                path="/hcmRestApi/resources/11.13.18.05/absences/action/loadProjectedBalance">
+                <http:body><![CDATA[#[output application/json
+---
+{
+    "entry": {
+        "absenceTypeId": vars.requestBody.absenceTypeId default "0",
+        "assignmentId": vars.requestBody.assignmentId default "0",
+        "duration": "0.1",
+        "endDate": vars.planPeriodEndDate,
+        "endTime": "08:00",
+        "legalEntityId": vars.requestBody.legalEntityId default "0",
+        "openEndedFlag": "N",
+        "overridden": "N",
+        "personId": vars.requestBody.personId default "0",
+        "startDate": vars.planPeriodEndDate,
+        "startTime": "08:00",
+        "uom": "D",
+        "userContext": "EMP"
+    },
+    "entryDetails": []
+}]]]></http:body>
+                <http:headers><![CDATA[#[output application/java
+---
+{
+    "Rest-Framework-version" : "4",
+    "Content-Type" : "application/vnd.oracle.adf.action+json"
+}]]]></http:headers>
+            </http:request>
+                </otherwise>
+            </choice>
+
+                <error-handler>
+                <!-- 400 BAD_REQUEST: Oracle rechaza el tipo de ausencia para este empleado.
+                     Se trata como "sin saldo" (days: 0) para no romper el scatter-gather del summary.
+                     FIX: logException="false" suprime el ERROR log espurio en DefaultExceptionListener,
+                     ya que este 400 es un caso esperado (tipo de ausencia no aplica al empleado). -->
+                <on-error-continue type="HTTP:BAD_REQUEST" logException="false" doc:name="On 400 - Return 0 days" doc:id="sapi-balance-err-400-001">
+                    <logger level="WARN" doc:name="WARN Balance 400" doc:id="sapi-balance-warn-400-001"
+                        message='#[output application/java --- "WARN | " ++ flow.name ++ " | Oracle 400 para absenceTypeId=" ++ (vars.requestBody.absenceTypeId default "?") ++ " | Se retorna days=0 | " ++ error.description]' />
+                    <ee:transform doc:name="Set days 0" doc:id="sapi-balance-err-400-dw-001">
+                        <ee:message>
+                            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ "result": { "projectedBalance": 0 } }]]></ee:set-payload>
+                        </ee:message>
+                    </ee:transform>
+                </on-error-continue>
+                <!-- Otros errores HTTP (401, 403, 500, etc.) sí propagan -->
+                <on-error-propagate when="#[error.errorType.namespace == 'HTTP' and error.errorType.identifier != 'CONNECTIVITY' and error.errorType.identifier != 'TIMEOUT' and error.errorType.identifier != 'BAD_REQUEST']">
+                    <!-- Descompresión gzip + log + response centralizados en handler global de sapi-oracle-main -->
+                    <set-variable variableName="oracleRawStream"      value="#[error.errorMessage.payload]" doc:name="Save Oracle Error Stream"/>
+                    <set-variable variableName="oracleHttpStatus"     value="#[error.errorType.identifier]" doc:name="Save Oracle HTTP Status"/>
+                    <set-variable variableName="oracleErrorDescription" value="#[error.description]" doc:name="Save Oracle Error Description"/>
+                    <raise-error type="APP:ORACLE_ERROR_RESPONSE" description="#[error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:CONNECTIVITY">
+                    <raise-error type="APP:CONNECTIVITY_ERROR" description="#['Cannot connect to Oracle: ' ++ error.description]"/>
+                </on-error-propagate>
+                <on-error-propagate type="HTTP:TIMEOUT">
+                    <raise-error type="APP:TIMEOUT_ERROR" description="#['Oracle request timed out: ' ++ error.description]"/>
+                </on-error-propagate>
+            </error-handler>
+        </try>
+
+        <logger level="INFO" doc:name="LOG Tiempo Oracle HCM Balance"
+            doc:id="sapi-log-bal-oracle-time-001"
+            message='#[%dw 2.0
+output application/java
+var ms = ((now() as DateTime) - vars.startOracleCall) as Number {unit: "milliseconds"}
+---
+"[TIMING] " ++ flow.name ++ " | Oracle HCM /loadProjectedBalance | absenceTypeId=" ++ (vars.requestBody.absenceTypeId default "?") ++ " | tiempo=" ++ ms as String ++ "ms"]' />
+
+        <!-- Tiempo inicio DataWeave transform -->
+        <set-variable variableName="startDwTransform" value="#[(now() as DateTime)]"
+            doc:name="Set startDwTransform" doc:id="sapi-var-bal-start-dw-001" />
+
+        <ee:transform doc:name="Extract Balance" doc:id="sapi-balance-transform-001" >
+            <ee:message >
+                <ee:set-payload ><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "days": (payload.result.projectedBalance default payload.projectedBalance default payload.ProjectedBalance default payload.AvailableBalance default payload.balance default 0) as Number,
+    // Último día en que se pueden usar los días de este tipo (null si no se pudo ubicar el plan)
+    "fechaLimite": vars.planPeriod.fechaLimite default null,
+    "absenceTypeName": vars.planPeriod.absenceTypeName default null,
+    "planName": vars.planPeriod.planName default null,
+    "planPeriodStartDate": vars.planPeriod.planPeriodStartDate default null,
+    "planPeriodEndDate": vars.planPeriod.planPeriodEndDate default null
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <!-- Log tiempos: DataWeave + total flujo -->
+        <logger level="INFO" doc:name="LOG Timing Balance Flow"
+            doc:id="sapi-log-bal-timing-001"
+            message='#[%dw 2.0
+output application/java
+var dwMs    = ((now() as DateTime) - vars.startDwTransform) as Number {unit: "milliseconds"}
+var totalMs = ((now() as DateTime) - vars.startBalanceFlow) as Number {unit: "milliseconds"}
+---
+"[TIMING] " ++ flow.name ++ " | absenceTypeId=" ++ (vars.requestBody.absenceTypeId default "?") ++ " | days=" ++ (payload.days default 0 as String) ++ " | dw_transform=" ++ dwMs as String ++ "ms | total_sapi_oracle_balance=" ++ totalMs as String ++ "ms"]' />
+
+        <logger level="INFO" doc:name="Logger" doc:id="sapi-balance-log-001" message="Balance Response -> #[payload]" />
+    </flow>
+</mule>

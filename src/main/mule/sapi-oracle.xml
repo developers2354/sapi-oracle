@@ -1,0 +1,617 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core" xmlns:apikit="http://www.mulesoft.org/schema/mule/mule-apikit" xmlns:compression="http://www.mulesoft.org/schema/mule/compression" xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:http="http://www.mulesoft.org/schema/mule/http" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd http://www.mulesoft.org/schema/mule/mule-apikit http://www.mulesoft.org/schema/mule/mule-apikit/current/mule-apikit.xsd http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd http://www.mulesoft.org/schema/mule/compression http://www.mulesoft.org/schema/mule/compression/current/mule-compression.xsd">
+	<apikit:config name="sapi-oracle-config" api="api/sapi-oracle-v2.raml" outboundHeadersMapName="outboundHeaders" httpStatusVarName="httpStatus" />
+    <flow name="sapi-oracle-main">
+        <http:listener path="/api/v1/*" config-ref="api-httpListenerConfig">
+            <http:response statusCode="#[vars.httpStatus default 200]">
+                <http:headers><![CDATA[#[(vars.outboundHeaders default {}) ++ {"x-trace-id": vars.traceId default correlationId}]]]></http:headers>
+            </http:response>
+            <http:error-response statusCode="#[vars.httpStatus default 500]">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[(vars.outboundHeaders default {}) ++ {"x-trace-id": vars.traceId default correlationId}]]]></http:headers>
+            </http:error-response>
+        </http:listener>
+        <set-variable value="#[now()]" doc:name="Set StartDate" doc:id="c9d6acca-f413-4e83-8dd7-93eb8f8b9374" variableName="startDate" />
+		<set-variable value="#[attributes.headers['x-trace-id'] default correlationId]" doc:name="Set TraceId" doc:id="set-traceid-sapi-001" variableName="traceId" />
+		<apikit:router config-ref="sapi-oracle-config" />
+		<!-- FIX: Resetear httpStatus a 200 después del router.
+		     Evita que un httpStatus=500 puesto por on-error-continue en un sub-flujo
+		     se filtre al <http:response> del main cuando el flujo completó sin error. -->
+		<set-variable variableName="httpStatus" value="#[200]" doc:name="Reset httpStatus on success" doc:id="fix-reset-httpstatus-sapi-001" />
+		<!-- Solo se inspecciona payload.error si la respuesta es JSON: en descargas (CSV/XLSX/PDF) "payload is Object"
+		     obligaba a DataWeave a leer el archivo completo solo para el log. -->
+		<logger level="INFO" doc:name="Logger Final" doc:id="090db9bb-6a84-44c8-8307-fcd9c7162393" message="#[%dw 2.0&#10;output application/json&#10;---&#10;if (if (((payload.^mimeType default &quot;&quot;) as String) contains &quot;json&quot;) (if (payload is Object) payload.error.id == null else true) else true) {&#10;    &quot;level&quot;: &quot;INFO&quot;,&#10;    &quot;schemaVersion&quot;: &quot;1.0.0&quot;,&#10;    &quot;logType&quot;: &quot;SYSTEM&quot;,&#10;    &quot;sourceIP&quot;: (attributes.remoteAddress default &quot;N/A&quot;) replace &quot;/&quot; with &quot;&quot; replace /[0-9]/ with &quot;x&quot;,&#10;    &quot;status&quot;: &quot;SUCCESS&quot;,&#10;    &quot;message&quot;: (attributes.method default &quot;&quot;) ++ &quot; &quot; ++ (attributes.requestPath default &quot;&quot;),&#10;    &quot;logOrigin&quot;: &quot;INTERNAL&quot;,&#10;    &quot;timestamp&quot;: (now() &gt;&gt; &quot;UTC&quot;) as String {format: &quot;dd/MM/yyyy:HH:mm:ss xxx&quot;},&#10;    &quot;tracingId&quot;: correlationId default &quot;&quot;,&#10;    &quot;hostname&quot;: server.host default &quot;Unknown-Host&quot;,&#10;    &quot;eventType&quot;: &quot;SYSTEM_TASK_COMPLETED&quot;,&#10;    &quot;application&quot;:&#10;    {&#10;        &quot;name&quot;: p('app.name') default &quot;&quot;,&#10;        &quot;version&quot;: &quot;1.0.0&quot;,&#10;        &quot;env&quot;: p('mule.env') default &quot;&quot;,&#10;        &quot;kind&quot;: &quot;rest-service&quot;&#10;    },&#10;    &quot;measurement&quot;:&#10;    {&#10;        &quot;method&quot;: flow.name,&#10;        &quot;elapsedTime&quot;: (now() - vars.startDate) as Number {unit: &quot;milliseconds&quot;}&#10;    },&#10;    &quot;destinationIP&quot;: (attributes.localAddress default &quot;N/A&quot;) replace &quot;/&quot; with &quot;&quot; replace /[0-9]/ with &quot;x&quot;,&#10;    &quot;additionalInfo&quot;:&#10;    {&#10;        &quot;clientID&quot;: correlationId default &quot;&quot;&#10;    }&#10;} else &quot;ERROR&quot;]" />
+		<error-handler>
+			<on-error-propagate type="APIKIT:BAD_REQUEST, APP:BAD_REQUEST">
+				<logger level="ERROR" doc:name="Logger Error" doc:id="73e21f03-474d-4fe1-8d95-e23e0e716845" message="#[%dw 2.0&#10;output application/json&#10;---&#10;{&#10;    &quot;level&quot;: &quot;ERROR&quot;,&#10;    &quot;schemaVersion&quot;: &quot;1.0.0&quot;,&#10;    &quot;logType&quot;: &quot;SYSTEM&quot;,&#10;    &quot;sourceIP&quot;: (attributes.remoteAddress default &quot;N/A&quot;) replace &quot;/&quot; with &quot;&quot; replace /[0-9]/ with &quot;x&quot;,&#10;    &quot;status&quot;: &quot;FAILED&quot;,&#10;    &quot;message&quot;: (attributes.method default &quot;&quot;) ++ &quot; &quot; ++ (attributes.requestPath default &quot;&quot;),&#10;    &quot;logOrigin&quot;: &quot;INTERNAL&quot;,&#10;    &quot;timestamp&quot;: (now() &gt;&gt; &quot;UTC&quot;) as String {format: &quot;dd/MM/yyyy:HH:mm:ss xxx&quot;},&#10;    &quot;tracingId&quot;: correlationId default &quot;&quot;,&#10;    &quot;hostname&quot;: server.host default &quot;Unknown-Host&quot;,&#10;    &quot;eventType&quot;: &quot;SYSTEM_&quot; ++ (error.errorType.namespace default &quot;UNKNOWN&quot;) ++ &quot;:&quot; ++ (error.errorType.identifier default &quot;ERROR&quot;),&#10;    &quot;application&quot;:&#10;    {&#10;        &quot;name&quot;: p('app.name') default &quot;&quot;,&#10;        &quot;version&quot;: &quot;1.0.0&quot;,&#10;        &quot;env&quot;: p('mule.env') default &quot;&quot;,&#10;        &quot;kind&quot;: &quot;rest-service&quot;&#10;    },&#10;    &quot;measurement&quot;:&#10;    {&#10;        &quot;method&quot;: flow.name,&#10;        &quot;elapsedTime&quot;: (now() - vars.startDate) as Number {unit: &quot;milliseconds&quot;}&#10;    },&#10;    &quot;destinationIP&quot;: (attributes.localAddress default &quot;N/A&quot;) replace &quot;/&quot; with &quot;&quot; replace /[0-9]/ with &quot;x&quot;,&#10;    &quot;additionalInfo&quot;:&#10;    {&#10;        &quot;clientID&quot;: correlationId default &quot;&quot;&#10;    },&#10;    &quot;sourceFile&quot;: (error.failingComponent scan /[\w\-]+\.xml/)[0][0] default &quot;N/A&quot;,&#10;    &quot;exception&quot;: {&#10;        &quot;name&quot;: &quot;SYSTEM_&quot; ++ (error.errorType.namespace default &quot;UNKNOWN&quot;) ++ &quot;:&quot; ++ (error.errorType.identifier default &quot;ERROR&quot;),&#10;        &quot;message&quot;: &quot;Bad Request&quot;,&#10;        &quot;stackTrace&quot;: [error.failingComponent default &quot;&quot;]&#10;    }&#10;}]" />
+				<ee:transform doc:name="Transform Message">
+					<ee:message >
+						<ee:set-payload ><![CDATA[%dw 2.0
+output application/json
+---
+{
+	"error": {
+	    "id": "API-001",
+	    "code": 4001,
+	    "title": "BAD_REQUEST",
+	    "message": error.description,
+	    "description": "Faltan campos requeridos o contienen valores inválidos."
+	}
+}]]></ee:set-payload>
+					</ee:message>
+					<ee:variables >
+						<ee:set-variable variableName="httpStatus" ><![CDATA[400]]></ee:set-variable>
+						<ee:set-variable variableName="outboundHeaders" ><![CDATA[%dw 2.0
+output application/java
+---
+{
+	"x-content-type-options": "nosniff",
+	"cache-control": "no-cache",
+	"x-frame-options": "SAMEORIGIN",
+	"x-xss-protection": "1; mode=block"
+}]]></ee:set-variable>
+					</ee:variables>
+				</ee:transform>
+			</on-error-propagate>
+			<on-error-propagate type="APP:FORBIDDEN" doc:name="On Error Forbidden" doc:id="err-forbidden-sapi-001">
+				<ee:transform doc:name="Transform 403" doc:id="err-forbidden-sapi-002">
+					<ee:message>
+						<ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-011",
+        "code": 4011,
+        "title": "FORBIDDEN",
+        "message": error.description,
+        "description": "La solicitud no tiene autorización para modificar este recurso."
+    }
+}]]></ee:set-payload>
+					</ee:message>
+					<ee:variables>
+						<ee:set-variable variableName="httpStatus"><![CDATA[403]]></ee:set-variable>
+					</ee:variables>
+				</ee:transform>
+			</on-error-propagate>
+			<on-error-propagate type="APP:NOT_FOUND" doc:name="On Error Not Found (negocio)" doc:id="err-app-nf-sapi-001">
+				<ee:transform doc:name="Transform 404" doc:id="err-app-nf-sapi-002">
+					<ee:message>
+						<ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-002",
+        "code": 4002,
+        "title": "NOT_FOUND",
+        "message": error.description,
+        "description": "Registro no encontrado."
+    }
+}]]></ee:set-payload>
+					</ee:message>
+					<ee:variables>
+						<ee:set-variable variableName="httpStatus"><![CDATA[404]]></ee:set-variable>
+					</ee:variables>
+				</ee:transform>
+			</on-error-propagate>
+			<on-error-propagate type="APP:CONFLICT" doc:name="On Error Conflict" doc:id="err-conflict-sapi-001">
+				<ee:transform doc:name="Transform 409" doc:id="err-conflict-sapi-002">
+					<ee:message>
+						<ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-012",
+        "code": 4012,
+        "title": "CONFLICT",
+        "message": error.description,
+        // La app muestra "description": se envía el mismo mensaje para el colaborador
+        // (ej. fecha límite de los días o estado de la solicitud) en lugar de un texto genérico.
+        "description": if (isEmpty(error.description default "")) "El estado actual de la ausencia no permite la operación solicitada." else error.description
+    }
+}]]></ee:set-payload>
+					</ee:message>
+					<ee:variables>
+						<ee:set-variable variableName="httpStatus"><![CDATA[409]]></ee:set-variable>
+					</ee:variables>
+				</ee:transform>
+			</on-error-propagate>
+            <on-error-propagate type="APIKIT:NOT_FOUND">
+                <logger level="ERROR" doc:name="Logger Error" doc:id="11b1664d-8c3c-40c1-8596-3a969c7ea79e" message="#[%dw 2.0&#10;output application/json&#10;---&#10;{&#10;    &quot;level&quot;: &quot;ERROR&quot;,&#10;    &quot;schemaVersion&quot;: &quot;1.0.0&quot;,&#10;    &quot;logType&quot;: &quot;SYSTEM&quot;,&#10;    &quot;sourceIP&quot;: (attributes.remoteAddress default &quot;N/A&quot;) replace &quot;/&quot; with &quot;&quot; replace /[0-9]/ with &quot;x&quot;,&#10;    &quot;status&quot;: &quot;FAILED&quot;,&#10;    &quot;message&quot;: (attributes.method default &quot;&quot;) ++ &quot; &quot; ++ (attributes.requestPath default &quot;&quot;),&#10;    &quot;logOrigin&quot;: &quot;INTERNAL&quot;,&#10;    &quot;timestamp&quot;: (now() &gt;&gt; &quot;UTC&quot;) as String {format: &quot;dd/MM/yyyy:HH:mm:ss xxx&quot;},&#10;    &quot;tracingId&quot;: correlationId default &quot;&quot;,&#10;    &quot;hostname&quot;: server.host default &quot;Unknown-Host&quot;,&#10;    &quot;eventType&quot;: &quot;SYSTEM_&quot; ++ (error.errorType.namespace default &quot;UNKNOWN&quot;) ++ &quot;:&quot; ++ (error.errorType.identifier default &quot;ERROR&quot;),&#10;    &quot;application&quot;:&#10;    {&#10;        &quot;name&quot;: p('app.name') default &quot;&quot;,&#10;        &quot;version&quot;: &quot;1.0.0&quot;,&#10;        &quot;env&quot;: p('mule.env') default &quot;&quot;,&#10;        &quot;kind&quot;: &quot;rest-service&quot;&#10;    },&#10;    &quot;measurement&quot;:&#10;    {&#10;        &quot;method&quot;: flow.name,&#10;        &quot;elapsedTime&quot;: (now() - vars.startDate) as Number {unit: &quot;milliseconds&quot;}&#10;    },&#10;    &quot;destinationIP&quot;: (attributes.localAddress default &quot;N/A&quot;) replace &quot;/&quot; with &quot;&quot; replace /[0-9]/ with &quot;x&quot;,&#10;    &quot;additionalInfo&quot;:&#10;    {&#10;        &quot;clientID&quot;: correlationId default &quot;&quot;&#10;    },&#10;    &quot;sourceFile&quot;: (error.failingComponent scan /[\w\-]+\.xml/)[0][0] default &quot;N/A&quot;,&#10;    &quot;exception&quot;: {&#10;        &quot;name&quot;: &quot;SYSTEM_&quot; ++ (error.errorType.namespace default &quot;UNKNOWN&quot;) ++ &quot;:&quot; ++ (error.errorType.identifier default &quot;ERROR&quot;),&#10;        &quot;message&quot;: &quot;Endpoint not found&quot;,&#10;        &quot;stackTrace&quot;: [error.failingComponent default &quot;&quot;]&#10;    }&#10;}]" />
+                <ee:transform doc:name="Transform Message">
+					<ee:message >
+						<ee:set-payload ><![CDATA[%dw 2.0
+output application/json
+---
+{
+	"error": {
+	    "id": "API-002",
+	    "code": 4002,
+	    "title": "NOT_FOUND",
+	    "message": "Recurso no encontrado.",
+	    "description": "El recurso solicitado no se encontró en el servidor."
+	}
+}]]></ee:set-payload>
+					</ee:message>
+					<ee:variables >
+						<ee:set-variable variableName="httpStatus" ><![CDATA[404]]></ee:set-variable>
+						<ee:set-variable variableName="outboundHeaders" ><![CDATA[%dw 2.0
+output application/java
+---
+{
+	"x-content-type-options": "nosniff",
+	"cache-control": "no-cache",
+	"x-frame-options": "SAMEORIGIN",
+	"x-xss-protection": "1; mode=block"
+}]]></ee:set-variable>
+					</ee:variables>
+				</ee:transform>
+			</on-error-propagate>
+            <on-error-propagate type="APIKIT:METHOD_NOT_ALLOWED">
+                <logger level="ERROR" doc:name="Logger Error" doc:id="f8fcfa67-4297-4970-823e-7f5f35e458bc" message="#[%dw 2.0&#10;output application/json&#10;---&#10;{&#10;    &quot;level&quot;: &quot;ERROR&quot;,&#10;    &quot;schemaVersion&quot;: &quot;1.0.0&quot;,&#10;    &quot;logType&quot;: &quot;SYSTEM&quot;,&#10;    &quot;sourceIP&quot;: (attributes.remoteAddress default &quot;N/A&quot;) replace &quot;/&quot; with &quot;&quot; replace /[0-9]/ with &quot;x&quot;,&#10;    &quot;status&quot;: &quot;FAILED&quot;,&#10;    &quot;message&quot;: (attributes.method default &quot;&quot;) ++ &quot; &quot; ++ (attributes.requestPath default &quot;&quot;),&#10;    &quot;logOrigin&quot;: &quot;INTERNAL&quot;,&#10;    &quot;timestamp&quot;: (now() &gt;&gt; &quot;UTC&quot;) as String {format: &quot;dd/MM/yyyy:HH:mm:ss xxx&quot;},&#10;    &quot;tracingId&quot;: correlationId default &quot;&quot;,&#10;    &quot;hostname&quot;: server.host default &quot;Unknown-Host&quot;,&#10;    &quot;eventType&quot;: &quot;SYSTEM_&quot; ++ (error.errorType.namespace default &quot;UNKNOWN&quot;) ++ &quot;:&quot; ++ (error.errorType.identifier default &quot;ERROR&quot;),&#10;    &quot;application&quot;:&#10;    {&#10;        &quot;name&quot;: p('app.name') default &quot;&quot;,&#10;        &quot;version&quot;: &quot;1.0.0&quot;,&#10;        &quot;env&quot;: p('mule.env') default &quot;&quot;,&#10;        &quot;kind&quot;: &quot;rest-service&quot;&#10;    },&#10;    &quot;measurement&quot;:&#10;    {&#10;        &quot;method&quot;: flow.name,&#10;        &quot;elapsedTime&quot;: (now() - vars.startDate) as Number {unit: &quot;milliseconds&quot;}&#10;    },&#10;    &quot;destinationIP&quot;: (attributes.localAddress default &quot;N/A&quot;) replace &quot;/&quot; with &quot;&quot; replace /[0-9]/ with &quot;x&quot;,&#10;    &quot;additionalInfo&quot;:&#10;    {&#10;        &quot;clientID&quot;: correlationId default &quot;&quot;&#10;    },&#10;    &quot;sourceFile&quot;: (error.failingComponent scan /[\w\-]+\.xml/)[0][0] default &quot;N/A&quot;,&#10;    &quot;exception&quot;: {&#10;        &quot;name&quot;: &quot;SYSTEM_&quot; ++ (error.errorType.namespace default &quot;UNKNOWN&quot;) ++ &quot;:&quot; ++ (error.errorType.identifier default &quot;ERROR&quot;),&#10;        &quot;message&quot;: &quot;Method not allowed&quot;,&#10;        &quot;stackTrace&quot;: [error.failingComponent default &quot;&quot;]&#10;    }&#10;}]" />
+                <ee:transform doc:name="Transform Message">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+	"error": {
+	    "id": "API-003",
+	    "code": 4003,
+	    "title": "METHOD_NOT_ALLOWED",
+	    "message": "Método no permitido.",
+	    "description": "El método utilizado no es soportado por el recurso solicitado."
+	}
+}]]></ee:set-payload>
+					</ee:message>
+					<ee:variables >
+						<ee:set-variable variableName="httpStatus" ><![CDATA[405]]></ee:set-variable>
+						<ee:set-variable variableName="outboundHeaders" ><![CDATA[%dw 2.0
+output application/java
+---
+{
+	"x-content-type-options": "nosniff",
+	"cache-control": "no-cache",
+	"x-frame-options": "SAMEORIGIN",
+	"x-xss-protection": "1; mode=block"
+}]]></ee:set-variable>
+					</ee:variables>
+				</ee:transform>
+			</on-error-propagate>
+            <on-error-propagate type="APIKIT:NOT_ACCEPTABLE">
+                <logger level="ERROR" doc:name="Logger Error" doc:id="22dda3e6-7843-4eab-85c3-0c3471ff5b84" message="#[%dw 2.0&#10;output application/json&#10;---&#10;{&#10;    &quot;level&quot;: &quot;ERROR&quot;,&#10;    &quot;schemaVersion&quot;: &quot;1.0.0&quot;,&#10;    &quot;logType&quot;: &quot;SYSTEM&quot;,&#10;    &quot;sourceIP&quot;: (attributes.remoteAddress default &quot;N/A&quot;) replace &quot;/&quot; with &quot;&quot; replace /[0-9]/ with &quot;x&quot;,&#10;    &quot;status&quot;: &quot;FAILED&quot;,&#10;    &quot;message&quot;: (attributes.method default &quot;&quot;) ++ &quot; &quot; ++ (attributes.requestPath default &quot;&quot;),&#10;    &quot;logOrigin&quot;: &quot;INTERNAL&quot;,&#10;    &quot;timestamp&quot;: (now() &gt;&gt; &quot;UTC&quot;) as String {format: &quot;dd/MM/yyyy:HH:mm:ss xxx&quot;},&#10;    &quot;tracingId&quot;: correlationId default &quot;&quot;,&#10;    &quot;hostname&quot;: server.host default &quot;Unknown-Host&quot;,&#10;    &quot;eventType&quot;: &quot;SYSTEM_&quot; ++ (error.errorType.namespace default &quot;UNKNOWN&quot;) ++ &quot;:&quot; ++ (error.errorType.identifier default &quot;ERROR&quot;),&#10;    &quot;application&quot;:&#10;    {&#10;        &quot;name&quot;: p('app.name') default &quot;&quot;,&#10;        &quot;version&quot;: &quot;1.0.0&quot;,&#10;        &quot;env&quot;: p('mule.env') default &quot;&quot;,&#10;        &quot;kind&quot;: &quot;rest-service&quot;&#10;    },&#10;    &quot;measurement&quot;:&#10;    {&#10;        &quot;method&quot;: flow.name,&#10;        &quot;elapsedTime&quot;: (now() - vars.startDate) as Number {unit: &quot;milliseconds&quot;}&#10;    },&#10;    &quot;destinationIP&quot;: (attributes.localAddress default &quot;N/A&quot;) replace &quot;/&quot; with &quot;&quot; replace /[0-9]/ with &quot;x&quot;,&#10;    &quot;additionalInfo&quot;:&#10;    {&#10;        &quot;clientID&quot;: correlationId default &quot;&quot;&#10;    },&#10;    &quot;sourceFile&quot;: (error.failingComponent scan /[\w\-]+\.xml/)[0][0] default &quot;N/A&quot;,&#10;    &quot;exception&quot;: {&#10;        &quot;name&quot;: &quot;SYSTEM_&quot; ++ (error.errorType.namespace default &quot;UNKNOWN&quot;) ++ &quot;:&quot; ++ (error.errorType.identifier default &quot;ERROR&quot;),&#10;        &quot;message&quot;: &quot;Not acceptable&quot;,&#10;        &quot;stackTrace&quot;: [error.failingComponent default &quot;&quot;]&#10;    }&#10;}]" />
+                <ee:transform doc:name="Transform Message">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-004",
+        "code": 4004,
+        "title": "NOT_ACCEPTABLE",
+        "message": "Formato no aceptable.",
+        "description": "El formato de datos solicitado no es soportado por el servidor."
+    }
+}]]></ee:set-payload>
+					</ee:message>
+					<ee:variables >
+						<ee:set-variable variableName="httpStatus" ><![CDATA[406]]></ee:set-variable>
+						<ee:set-variable variableName="outboundHeaders" ><![CDATA[%dw 2.0
+output application/java
+---
+{
+	"x-content-type-options": "nosniff",
+	"cache-control": "no-cache",
+	"x-frame-options": "SAMEORIGIN",
+	"x-xss-protection": "1; mode=block"
+}]]></ee:set-variable>
+					</ee:variables>
+				</ee:transform>
+			</on-error-propagate>
+            <on-error-propagate type="APIKIT:UNSUPPORTED_MEDIA_TYPE">
+                <logger level="ERROR" doc:name="Logger Error" doc:id="97928ebd-e869-4b71-8754-e8e7ba9024c8" message="#[%dw 2.0&#10;output application/json&#10;---&#10;{&#10;    &quot;level&quot;: &quot;ERROR&quot;,&#10;    &quot;schemaVersion&quot;: &quot;1.0.0&quot;,&#10;    &quot;logType&quot;: &quot;SYSTEM&quot;,&#10;    &quot;sourceIP&quot;: (attributes.remoteAddress default &quot;N/A&quot;) replace &quot;/&quot; with &quot;&quot; replace /[0-9]/ with &quot;x&quot;,&#10;    &quot;status&quot;: &quot;FAILED&quot;,&#10;    &quot;message&quot;: (attributes.method default &quot;&quot;) ++ &quot; &quot; ++ (attributes.requestPath default &quot;&quot;),&#10;    &quot;logOrigin&quot;: &quot;INTERNAL&quot;,&#10;    &quot;timestamp&quot;: (now() &gt;&gt; &quot;UTC&quot;) as String {format: &quot;dd/MM/yyyy:HH:mm:ss xxx&quot;},&#10;    &quot;tracingId&quot;: correlationId default &quot;&quot;,&#10;    &quot;hostname&quot;: server.host default &quot;Unknown-Host&quot;,&#10;    &quot;eventType&quot;: &quot;SYSTEM_&quot; ++ (error.errorType.namespace default &quot;UNKNOWN&quot;) ++ &quot;:&quot; ++ (error.errorType.identifier default &quot;ERROR&quot;),&#10;    &quot;application&quot;:&#10;    {&#10;        &quot;name&quot;: p('app.name') default &quot;&quot;,&#10;        &quot;version&quot;: &quot;1.0.0&quot;,&#10;        &quot;env&quot;: p('mule.env') default &quot;&quot;,&#10;        &quot;kind&quot;: &quot;rest-service&quot;&#10;    },&#10;    &quot;measurement&quot;:&#10;    {&#10;        &quot;method&quot;: flow.name,&#10;        &quot;elapsedTime&quot;: (now() - vars.startDate) as Number {unit: &quot;milliseconds&quot;}&#10;    },&#10;    &quot;destinationIP&quot;: (attributes.localAddress default &quot;N/A&quot;) replace &quot;/&quot; with &quot;&quot; replace /[0-9]/ with &quot;x&quot;,&#10;    &quot;additionalInfo&quot;:&#10;    {&#10;        &quot;clientID&quot;: correlationId default &quot;&quot;&#10;    },&#10;    &quot;sourceFile&quot;: (error.failingComponent scan /[\w\-]+\.xml/)[0][0] default &quot;N/A&quot;,&#10;    &quot;exception&quot;: {&#10;        &quot;name&quot;: &quot;SYSTEM_&quot; ++ (error.errorType.namespace default &quot;UNKNOWN&quot;) ++ &quot;:&quot; ++ (error.errorType.identifier default &quot;ERROR&quot;),&#10;        &quot;message&quot;: &quot;Unsupported media type&quot;,&#10;        &quot;stackTrace&quot;: [error.failingComponent default &quot;&quot;]&#10;    }&#10;}]"/>
+                <ee:transform doc:name="Transform Message">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    "error": {
+        "id": "API-005",
+        "code": 4005,
+        "title": "UNSUPPORTED_MEDIA_TYPE",
+        "message": "Tipo de contenido inválido.",
+        "description": "El tipo de medio del cuerpo de la solicitud no es soportado por el servidor."
+    }
+}]]></ee:set-payload>
+					</ee:message>
+					<ee:variables >
+						<ee:set-variable variableName="httpStatus" ><![CDATA[415]]></ee:set-variable>
+						<ee:set-variable variableName="outboundHeaders" ><![CDATA[%dw 2.0
+output application/java
+---
+{
+	"x-content-type-options": "nosniff",
+	"cache-control": "no-cache",
+	"x-frame-options": "SAMEORIGIN",
+	"x-xss-protection": "1; mode=block"
+}]]></ee:set-variable>
+					</ee:variables>
+				</ee:transform>
+			</on-error-propagate>
+            <on-error-propagate type="APIKIT:NOT_IMPLEMENTED">
+                <logger level="ERROR" doc:name="Logger Error" doc:id="5e2eb6dc-ab80-4fa2-9f95-32af22185982" message="#[%dw 2.0&#10;output application/json&#10;---&#10;{&#10;    &quot;level&quot;: &quot;ERROR&quot;,&#10;    &quot;schemaVersion&quot;: &quot;1.0.0&quot;,&#10;    &quot;logType&quot;: &quot;SYSTEM&quot;,&#10;    &quot;sourceIP&quot;: (attributes.remoteAddress default &quot;N/A&quot;) replace &quot;/&quot; with &quot;&quot; replace /[0-9]/ with &quot;x&quot;,&#10;    &quot;status&quot;: &quot;FAILED&quot;,&#10;    &quot;message&quot;: (attributes.method default &quot;&quot;) ++ &quot; &quot; ++ (attributes.requestPath default &quot;&quot;),&#10;    &quot;logOrigin&quot;: &quot;INTERNAL&quot;,&#10;    &quot;timestamp&quot;: (now() &gt;&gt; &quot;UTC&quot;) as String {format: &quot;dd/MM/yyyy:HH:mm:ss xxx&quot;},&#10;    &quot;tracingId&quot;: correlationId default &quot;&quot;,&#10;    &quot;hostname&quot;: server.host default &quot;Unknown-Host&quot;,&#10;    &quot;eventType&quot;: &quot;SYSTEM_&quot; ++ (error.errorType.namespace default &quot;UNKNOWN&quot;) ++ &quot;:&quot; ++ (error.errorType.identifier default &quot;ERROR&quot;),&#10;    &quot;application&quot;:&#10;    {&#10;        &quot;name&quot;: p('app.name') default &quot;&quot;,&#10;        &quot;version&quot;: &quot;1.0.0&quot;,&#10;        &quot;env&quot;: p('mule.env') default &quot;&quot;,&#10;        &quot;kind&quot;: &quot;rest-service&quot;&#10;    },&#10;    &quot;measurement&quot;:&#10;    {&#10;        &quot;method&quot;: flow.name,&#10;        &quot;elapsedTime&quot;: (now() - vars.startDate) as Number {unit: &quot;milliseconds&quot;}&#10;    },&#10;    &quot;destinationIP&quot;: (attributes.localAddress default &quot;N/A&quot;) replace &quot;/&quot; with &quot;&quot; replace /[0-9]/ with &quot;x&quot;,&#10;    &quot;additionalInfo&quot;:&#10;    {&#10;        &quot;clientID&quot;: correlationId default &quot;&quot;&#10;    },&#10;    &quot;sourceFile&quot;: (error.failingComponent scan /[\w\-]+\.xml/)[0][0] default &quot;N/A&quot;,&#10;    &quot;exception&quot;: {&#10;        &quot;name&quot;: &quot;SYSTEM_&quot; ++ (error.errorType.namespace default &quot;UNKNOWN&quot;) ++ &quot;:&quot; ++ (error.errorType.identifier default &quot;ERROR&quot;),&#10;        &quot;message&quot;: &quot;Invalid endpoint&quot;,&#10;        &quot;stackTrace&quot;: [error.failingComponent default &quot;&quot;]&#10;    }&#10;}]" />
+                <ee:transform doc:name="Transform Message">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+	"error": {
+	    "id": "API-006",
+	    "code": 4006,
+	    "title": "NOT_IMPLEMENTED",
+	    "message": "Método no implementado.",
+	    "description": "El servidor no soporta la funcionalidad requerida para atender la solicitud."
+	}
+}]]></ee:set-payload>
+					</ee:message>
+					<ee:variables >
+						<ee:set-variable variableName="httpStatus" ><![CDATA[501]]></ee:set-variable>
+						<ee:set-variable variableName="outboundHeaders" ><![CDATA[%dw 2.0
+output application/java
+---
+{
+	"x-content-type-options": "nosniff",
+	"cache-control": "no-cache",
+	"x-frame-options": "SAMEORIGIN",
+	"x-xss-protection": "1; mode=block"
+}]]></ee:set-variable>
+					</ee:variables>
+				</ee:transform>
+			</on-error-propagate>
+            <on-error-propagate type="APP:ORACLE_ERROR_RESPONSE" enableNotifications="true" logException="true">
+			<!-- oracleRawStream viene como Binary CRUDO (el error handler local lo captura sin convertir a String).
+			     Oracle SIEMPRE gzip-comprime el body de error → se descomprime aquí (centralizado para todos los GET).
+			     Fallback 1: si no venía gzip, se lee el binario como String plano.
+			     Fallback 2: si oracleRawStream es null (Oracle devolvió 404/204 sin body), se usa oracleErrorDescription. -->
+				<try doc:name="Decompress Oracle Error (global)" doc:id="sapi-main-decomp-001">
+					<choice doc:name="¿Hay body de Oracle?" doc:id="sapi-main-choice-rawstream-001">
+						<when expression="#[vars.oracleRawStream != null]">
+							<set-payload value="#[vars.oracleRawStream]" doc:name="Set Raw Error Binary"/>
+							<compression:decompress doc:name="Decompress GZip" target="oracleErrorPayload" targetValue='#[output application/java --- payload as String]'>
+								<compression:decompressor>
+									<compression:gzip-decompressor/>
+								</compression:decompressor>
+							</compression:decompress>
+						</when>
+						<otherwise>
+							<!-- Oracle no mandó body (ej: 404 sin contenido) → usar descripción HTTP como fallback -->
+							<set-variable variableName="oracleErrorPayload"
+								value="#[vars.oracleErrorDescription default '{}']"
+								doc:name="Fallback: no body from Oracle"/>
+						</otherwise>
+					</choice>
+					<error-handler>
+						<on-error-continue type="ANY" doc:name="On Decompress Error">
+							<!-- No venía gzip → leer el binario crudo como String plano -->
+							<set-variable variableName="oracleErrorPayload" value="#[%dw 2.0
+import try from dw::Runtime
+output application/java
+---
+(try(() -> vars.oracleRawStream as String).result) default (vars.oracleErrorDescription default '{}')]" doc:name="Fallback plain body"/>
+						</on-error-continue>
+					</error-handler>
+				</try>
+				<logger level="ERROR" doc:name="Oracle Error Body" doc:id="sapi-main-err-body-001" message='#[output application/java --- "ORACLE ERROR BODY | " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " | status=" ++ (vars.oracleHttpStatus default "UNKNOWN") ++ " | body=" ++ (vars.oracleErrorPayload default "{}")]' />
+				<logger level="ERROR" doc:name="Oracle Error Summary" doc:id="0af26fe4-d716-4095-8176-1858c4841dc1" message='#[output application/java --- "ORACLE ERROR RESPONSE | " ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " | oracleStatus=" ++ (vars.oracleHttpStatus default "UNKNOWN") ++ " | description=" ++ (error.description default "Oracle error")]' />
+				<logger level="ERROR" doc:name="Logger Error" doc:id="4d8f4c5c-1cea-4bc4-8cb1-9571b86a4c3b" message='#[output application/java --- "ORACLE ERROR LOG | flow=" ++ flow.name ++ " | traceId=" ++ (vars.traceId default correlationId) ++ " | eventType=" ++ ((error.errorType.namespace default "UNKNOWN") ++ ":" ++ (error.errorType.identifier default "ERROR")) ++ " | description=" ++ (error.description default "Oracle error")]' />
+                <ee:transform doc:name="Transform Message">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+import try from dw::Runtime
+output application/json
+var rawBody = vars.oracleErrorPayload default "{}"
+var tryResult = try(() -> read(rawBody, "application/json"))
+var oracleBody = if (tryResult.success and (tryResult.result is Object)) tryResult.result else {}
+var oracleDetails = if (oracleBody is Object) (oracleBody."o:errorDetails" default []) else []
+var oracleMessage = if (!isEmpty(oracleDetails)) (oracleDetails[0].detail default null) else null
+// Fallback en cascada: mensaje de Oracle → descripción HTTP capturada → descripción genérica
+var fallbackDesc = vars.oracleErrorDescription default error.description default "Error desconocido de Oracle."
+---
+{
+	"error": {
+	    "id": "API-010",
+	    "code": 5001,
+	    "title": "ORACLE_ERROR",
+	    "message": "Oracle Fusion devolvió un error.",
+	    "description": oracleMessage default fallbackDesc,
+	    "traceId": vars.traceId default correlationId,
+	    "oracleStatus": vars.oracleHttpStatus default "UNKNOWN",
+	    "oracleResponse": oracleBody
+	}
+}]]></ee:set-payload>
+					</ee:message>
+					<ee:variables >
+						<ee:set-variable variableName="httpStatus" ><![CDATA[%dw 2.0
+output application/java
+var statusMap = {
+	"BAD_REQUEST": 400,
+	"UNAUTHORIZED": 401,
+	"FORBIDDEN": 403,
+	"NOT_FOUND": 404,
+	"METHOD_NOT_ALLOWED": 405,
+	"CONFLICT": 409,
+	"INTERNAL_SERVER_ERROR": 500
+}
+---
+statusMap[vars.oracleHttpStatus default ""] default 500]]></ee:set-variable>
+						<ee:set-variable variableName="outboundHeaders" ><![CDATA[%dw 2.0
+output application/java
+---
+{
+	"x-content-type-options": "nosniff",
+	"cache-control": "no-cache",
+	"x-frame-options": "SAMEORIGIN",
+	"x-xss-protection": "1; mode=block"
+}]]></ee:set-variable>
+					</ee:variables>
+				</ee:transform>
+			</on-error-propagate>
+			<on-error-propagate type="APP:CONNECTIVITY_ERROR, HTTP:CONNECTIVITY" doc:name="On Error Connectivity" doc:id="err-conn-sapi-001">
+				<logger level="ERROR" doc:name="Logger Connectivity" doc:id="err-conn-sapi-002" message="#['Connectivity error | ' ++ flow.name ++ ' | ' ++ error.description]"/>
+				<ee:transform doc:name="Transform 503" doc:id="err-conn-sapi-003">
+					<ee:message>
+						<ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+	"error": {
+	    "id": "API-008",
+	    "code": 4008,
+	    "title": "SERVICE_UNAVAILABLE",
+	    "message": "El servicio de Oracle Fusion no está disponible.",
+	    "description": error.description
+	}
+}]]></ee:set-payload>
+					</ee:message>
+					<ee:variables>
+						<ee:set-variable variableName="httpStatus"><![CDATA[503]]></ee:set-variable>
+						<ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{
+	"x-content-type-options": "nosniff",
+	"cache-control": "no-cache",
+	"x-frame-options": "SAMEORIGIN",
+	"x-xss-protection": "1; mode=block"
+}]]></ee:set-variable>
+					</ee:variables>
+				</ee:transform>
+			</on-error-propagate>
+			<on-error-propagate type="APP:TIMEOUT_ERROR, HTTP:TIMEOUT" doc:name="On Error Timeout" doc:id="err-tout-sapi-001">
+				<logger level="ERROR" doc:name="Logger Timeout" doc:id="err-tout-sapi-002" message="#['Timeout error | ' ++ flow.name ++ ' | ' ++ error.description]"/>
+				<ee:transform doc:name="Transform 504" doc:id="err-tout-sapi-003">
+					<ee:message>
+						<ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+	"error": {
+	    "id": "API-009",
+	    "code": 4009,
+	    "title": "GATEWAY_TIMEOUT",
+	    "message": "La solicitud a Oracle Fusion excedió el tiempo de espera.",
+	    "description": error.description
+	}
+}]]></ee:set-payload>
+					</ee:message>
+					<ee:variables>
+						<ee:set-variable variableName="httpStatus"><![CDATA[504]]></ee:set-variable>
+						<ee:set-variable variableName="outboundHeaders"><![CDATA[%dw 2.0
+output application/java
+---
+{
+	"x-content-type-options": "nosniff",
+	"cache-control": "no-cache",
+	"x-frame-options": "SAMEORIGIN",
+	"x-xss-protection": "1; mode=block"
+}]]></ee:set-variable>
+					</ee:variables>
+				</ee:transform>
+			</on-error-propagate>
+			<on-error-propagate enableNotifications="true" logException="true" doc:name="On Error Propagate" doc:id="3dae9e1e-7e65-4dc2-bfa5-5632b456cd62">
+				<logger level="ERROR" doc:name="Logger Error" doc:id="2fb940da-9525-4040-a4bc-b3f37c29bb9b" message="#[%dw 2.0&#10;output application/json&#10;---&#10;{&#10;    &quot;level&quot;: &quot;ERROR&quot;,&#10;    &quot;schemaVersion&quot;: &quot;1.0.0&quot;,&#10;    &quot;logType&quot;: &quot;SYSTEM&quot;,&#10;    &quot;sourceIP&quot;: (attributes.remoteAddress default &quot;N/A&quot;) replace &quot;/&quot; with &quot;&quot; replace /[0-9]/ with &quot;x&quot;,&#10;    &quot;status&quot;: &quot;FAILED&quot;,&#10;    &quot;message&quot;: (attributes.method default &quot;&quot;) ++ &quot; &quot; ++ (attributes.requestPath default &quot;&quot;),&#10;    &quot;logOrigin&quot;: &quot;INTERNAL&quot;,&#10;    &quot;timestamp&quot;: (now() &gt;&gt; &quot;UTC&quot;) as String {format: &quot;dd/MM/yyyy:HH:mm:ss xxx&quot;},&#10;    &quot;tracingId&quot;: correlationId default &quot;&quot;,&#10;    &quot;hostname&quot;: server.host default &quot;Unknown-Host&quot;,&#10;    &quot;eventType&quot;: &quot;SYSTEM_&quot; ++ (error.errorType.namespace default &quot;UNKNOWN&quot;) ++ &quot;:&quot; ++ (error.errorType.identifier default &quot;ERROR&quot;),&#10;    &quot;application&quot;:&#10;    {&#10;        &quot;name&quot;: p('app.name') default &quot;&quot;,&#10;        &quot;version&quot;: &quot;1.0.0&quot;,&#10;        &quot;env&quot;: p('mule.env') default &quot;&quot;,&#10;        &quot;kind&quot;: &quot;rest-service&quot;&#10;    },&#10;    &quot;measurement&quot;:&#10;    {&#10;        &quot;method&quot;: flow.name,&#10;        &quot;elapsedTime&quot;: (now() - vars.startDate) as Number {unit: &quot;milliseconds&quot;}&#10;    },&#10;    &quot;destinationIP&quot;: (attributes.localAddress default &quot;N/A&quot;) replace &quot;/&quot; with &quot;&quot; replace /[0-9]/ with &quot;x&quot;,&#10;    &quot;additionalInfo&quot;:&#10;    {&#10;        &quot;clientID&quot;: correlationId default &quot;&quot;&#10;    },&#10;    &quot;sourceFile&quot;: (error.failingComponent scan /[\w\-]+\.xml/)[0][0] default &quot;N/A&quot;,&#10;    &quot;exception&quot;: {&#10;        &quot;name&quot;:  &quot;SYSTEM_&quot; ++ (error.errorType.namespace default &quot;UNKNOWN&quot;) ++ &quot;:&quot; ++ (error.errorType.identifier default &quot;ERROR&quot;),&#10;        &quot;message&quot;: &quot;Internal server error&quot;,&#10;        &quot;stackTrace&quot;: [error.failingComponent default &quot;&quot;]&#10;    }&#10;}]" />
+				<ee:transform doc:name="Transform Message" doc:id="283c1b1b-d52e-414e-8b75-3732b46f0353" >
+					<ee:message >
+						<ee:set-payload ><![CDATA[%dw 2.0
+output application/json
+---
+{
+	"error": {
+	    "id": "API-007",
+	    "code": 4007,
+	    "title": "INTERNAL_ERROR",
+	    "message": "Error interno del servidor.",
+	    "description": error.errorType.identifier
+	}
+}]]></ee:set-payload>
+					</ee:message>
+					<ee:variables >
+						<ee:set-variable variableName="httpStatus" ><![CDATA[500]]></ee:set-variable>
+						<ee:set-variable variableName="outboundHeaders" ><![CDATA[%dw 2.0
+output application/java
+---
+{
+    "x-content-type-options": "nosniff",
+    "cache-control": "no-cache",
+    "x-frame-options": "SAMEORIGIN",
+    "x-xss-protection": "1; mode=block"
+}]]></ee:set-variable>
+					</ee:variables>
+				</ee:transform>
+            </on-error-propagate>
+        </error-handler>
+    </flow>
+    <flow name="patch:\vacations\action:application\json:sapi-oracle-config">
+        <flow-ref name="patch-vacation-action-flow" doc:id="593eedf1-432c-40cd-ab14-1cd3a7ea1835"/>
+    </flow>
+    <flow name="get:\employee\(workerNumber):sapi-oracle-config">
+		<ee:transform doc:name="Transform Message">
+            <ee:variables>
+                <ee:set-variable variableName="workerNumber">attributes.uriParams.'workerNumber'</ee:set-variable>
+				<ee:set-variable variableName="includePhoto">attributes.queryParams.includePhoto default "true"</ee:set-variable>
+				<ee:set-variable variableName="lookupPersonId">attributes.queryParams.personId default ""</ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+        <flow-ref name="get-employee-info-flow" doc:id="b9aa5ec5-d551-4b72-87a0-1899af3b6840"/>
+    </flow>
+    <flow name="get:\vacations\schedule:sapi-oracle-config">
+		<set-variable value="#[attributes.queryParams.personId]" doc:name="personId" doc:id="020dfaf9-4cc9-4c8d-8128-bc2f5f9b34c3" variableName="personId" />
+		<set-variable value="#[attributes.queryParams.limit default '100']" doc:name="limit" doc:id="sapi-var-sched-limit-router-001" variableName="limit" />
+		<set-variable value="#[attributes.queryParams.offset default '0']" doc:name="offset" doc:id="sapi-var-sched-offset-router-001" variableName="offset" />
+		<set-variable value="#[attributes.queryParams.role default 'EMPLOYEE']" doc:name="role" doc:id="sapi-var-sched-role-router-001" variableName="role" />
+		<flow-ref name="get-vacation-schedule-flow" doc:id="99deafaf-02cf-46b6-aaa2-d09cf5aa39c7"/>
+    </flow>
+    <flow name="get:\vacations\details:sapi-oracle-config">
+		<set-variable value="#[attributes.queryParams.absenceId]" doc:name="absenceId" doc:id="828ce3ec-e5ff-417e-a49e-2bf6db48bb66" variableName="absenceId" />
+		<set-variable value="#[attributes.queryParams.personId]"  doc:name="personId"  doc:id="sapi-var-det-personid-001"              variableName="personId"  />
+		<set-variable value="#[attributes.queryParams.limit default '60']" doc:name="limit" doc:id="sapi-var-det-limit-001" variableName="limit" />
+		<set-variable value="#[attributes.queryParams.offset default '0']" doc:name="offset" doc:id="sapi-var-det-offset-001" variableName="offset" />
+		<flow-ref name="get-vacation-details-flow" doc:id="8f4c1caa-e90d-49f8-9902-61e03ec5bb17"/>
+    </flow>
+    <flow name="get:\vacations\types:sapi-oracle-config">
+        <set-variable value="#[attributes.queryParams.personId]" doc:name="personId" doc:id="8cecc3ac-9490-48ba-b5e2-3ed277329fb2" variableName="personId" />
+        <set-variable value="#[attributes.queryParams.assignmentId default '0']" doc:name="assignmentId" doc:id="sapi-apikit-types-aid-001" variableName="assignmentId" />
+        <set-variable value="#[attributes.queryParams.legalEntityId default '0']" doc:name="legalEntityId" doc:id="sapi-apikit-types-le-001" variableName="legalEntityId" />
+        <set-variable value="#[lower((attributes.queryParams.withBalances default 'false') as String) == 'true']" doc:name="withBalances" doc:id="sapi-apikit-types-wb-001" variableName="withBalances" />
+		<flow-ref name="get-vacation-types-flow" doc:id="b2d8f1c5-6579-47f7-a3cc-38cf8c7eb4e9"/>
+    </flow>
+    <flow name="post:\vacations\balance:application\json:sapi-oracle-config">
+        <flow-ref name="get-vacation-balance-flow" doc:id="sapi-apikit-post-balance-001"/>
+    </flow>
+    <flow name="post:\vacations:application\json:sapi-oracle-config">
+        <flow-ref name="post-vacation-save-flow" doc:id="29780ec5-3286-4bb7-8c75-760a0110369d"/>
+    </flow>
+    <flow name="patch:\vacations:application\json:sapi-oracle-config">
+        <flow-ref name="patch-vacation-update-flow" doc:id="c70c8221-0534-4095-bc90-eb7a33d2bc67"/>
+    </flow>
+    <flow name="post:\vacations\cancel:application\json:sapi-oracle-config">
+        <flow-ref name="post-vacation-cancel-flow" doc:id="sapi-apikit-post-cancel-001"/>
+    </flow>
+    <flow name="delete:\vacations\(absenceId):sapi-oracle-config" doc:id="sapi-apikit-delete-vacation-001">
+        <set-variable value="#[attributes.uriParams.absenceId]"          doc:name="absenceId" doc:id="sapi-var-del-vac-absid-001"  variableName="absenceId"  />
+        <set-variable value="#[attributes.queryParams.personId default '']" doc:name="personId" doc:id="sapi-var-del-vac-pid-001"    variableName="personId"   />
+        <flow-ref name="delete-vacation-flow" doc:id="sapi-apikit-delete-vacation-ref-001"/>
+    </flow>
+    <flow name="get:\vacations\overlaps:sapi-oracle-config">
+        <set-variable value="#[attributes.queryParams.personId default '']"  doc:name="personId"  doc:id="sapi-var-overlaps-router-pid-001"  variableName="personId"  />
+        <set-variable value="#[attributes.queryParams.managerId default '']" doc:name="managerId" doc:id="sapi-var-overlaps-router-mgr-001" variableName="managerId" />
+        <flow-ref name="get-vacation-overlaps-flow" doc:id="sapi-apikit-get-overlaps-001"/>
+    </flow>
+
+    <!-- ═══ Lote APIKit: endpoints migrados de listener propio al router ═══ -->
+
+    <!-- GET /employee/departments (query params: personId, assignmentId) -->
+    <flow name="get:\employee\departments:sapi-oracle-config">
+        <flow-ref name="get-departments-flow" doc:id="sapi-apikit-get-departments-001"/>
+    </flow>
+
+    <!-- ═══ Catálogos de combos de Reportes (Fase 2) ═══ -->
+    <flow name="get:\catalog\legal-employers:sapi-oracle-config">
+        <flow-ref name="get-catalog-legal-employers-flow" doc:id="sapi-apikit-get-catalog-le-001"/>
+    </flow>
+    <flow name="get:\catalog\directions:sapi-oracle-config">
+        <flow-ref name="get-catalog-directions-flow" doc:id="sapi-apikit-get-catalog-dir-001"/>
+    </flow>
+    <flow name="get:\catalog\departments:sapi-oracle-config">
+        <flow-ref name="get-catalog-departments-flow" doc:id="sapi-apikit-get-catalog-dep-001"/>
+    </flow>
+
+    <!-- ═══ RF27: solicitudes escaladas al N+2 ═══ -->
+    <flow name="get:\vacations\escalated:sapi-oracle-config">
+        <flow-ref name="get-escalated-requests-flow" doc:id="sapi-apikit-esc-001"/>
+    </flow>
+
+    <!-- ═══ RF26: días pendientes del excolaborador (Liquidaciones) ═══ -->
+    <flow name="get:\terminations\(employeeNumber)\pending-days:sapi-oracle-config">
+        <flow-ref name="get-termination-pending-days-flow" doc:id="sapi-apikit-liq-001"/>
+    </flow>
+
+    <!-- ═══ Autoaprobación RF7: disparo manual para pruebas (interno) ═══ -->
+    <flow name="post:\jobs\autoapproval:sapi-oracle-config">
+        <flow-ref name="autoapproval-manual-flow" doc:id="sapi-apikit-autoapproval-001"/>
+    </flow>
+
+    <!-- ═══ KPIs de Estructura: foto por gerente (scheduler-team-kpis.xml) ═══ -->
+    <flow name="post:\jobs\team-kpis:sapi-oracle-config">
+        <flow-ref name="team-kpis-manual-flow" doc:id="sapi-apikit-team-kpis-run-001"/>
+    </flow>
+    <flow name="get:\team\kpis:sapi-oracle-config">
+        <flow-ref name="get-team-kpis-flow" doc:id="sapi-apikit-team-kpis-get-001"/>
+    </flow>
+
+    <!-- ═══ Identidad del portal (Fase 2, permisos) ═══ -->
+    <flow name="get:\workers\by-email:sapi-oracle-config">
+        <flow-ref name="get-worker-by-email-flow" doc:id="sapi-apikit-get-worker-email-001"/>
+    </flow>
+
+    <!-- ═══ Seguridad: jerarquía para autorizar (bapi) ═══ -->
+    <flow name="get:\security\reports:sapi-oracle-config">
+        <flow-ref name="get-security-reports-flow" doc:id="sapi-apikit-sec-reports-001"/>
+    </flow>
+    <flow name="get:\security\absence:sapi-oracle-config">
+        <flow-ref name="get-security-absence-flow" doc:id="sapi-apikit-sec-abs-001"/>
+    </flow>
+    <flow name="get:\security\line-manager:sapi-oracle-config">
+        <flow-ref name="get-security-line-manager-flow" doc:id="sapi-apikit-sec-lm-001"/>
+    </flow>
+
+    <!-- ═══ Reportes Fase 2 (BI Publisher) ═══ -->
+    <flow name="get:\reports\general:sapi-oracle-config">
+        <flow-ref name="get-report-general-flow" doc:id="sapi-apikit-get-report-general-001"/>
+    </flow>
+    <flow name="get:\reports\terminations:sapi-oracle-config">
+        <flow-ref name="get-report-terminations-flow" doc:id="sapi-apikit-get-report-term-001"/>
+    </flow>
+    <flow name="get:\reports\general\export:sapi-oracle-config">
+        <flow-ref name="get-report-general-export-flow" doc:id="sapi-apikit-get-report-general-export-001"/>
+    </flow>
+    <flow name="get:\reports\terminations\export:sapi-oracle-config">
+        <flow-ref name="get-report-terminations-export-flow" doc:id="sapi-apikit-get-report-term-export-001"/>
+    </flow>
+
+    <!-- GET /employee/direct-reports (query params: personId, assignmentId) -->
+    <flow name="get:\employee\direct-reports:sapi-oracle-config">
+        <flow-ref name="get-direct-reports-flow" doc:id="sapi-apikit-get-direct-reports-001"/>
+    </flow>
+
+    <!-- GET /employee/{personId}/vacations/summary -->
+    <flow name="get:\employee\(personId)\vacations\summary:sapi-oracle-config">
+        <flow-ref name="get-vacation-summary-flow" doc:id="sapi-apikit-get-vac-summary-001"/>
+    </flow>
+
+    <!-- GET /workers/search -->
+    <flow name="get:\workers\search:sapi-oracle-config">
+        <flow-ref name="get-search-workers-flow" doc:id="sapi-apikit-get-search-workers-001"/>
+    </flow>
+
+    <!-- GET /team/employee/photo -->
+    <flow name="get:\team\employee\photo:sapi-oracle-config">
+        <flow-ref name="get-team-employee-photo-flow" doc:id="sapi-apikit-get-team-photo-001"/>
+    </flow>
+
+    <!-- GET /team/data -->
+    <flow name="get:\team\data:sapi-oracle-config">
+        <flow-ref name="get-team-data-flow" doc:id="sapi-apikit-get-team-data-001"/>
+    </flow>
+
+    <!-- POST /vacations/balance/add -->
+    <flow name="post:\vacations\balance\add:application\json:sapi-oracle-config">
+        <flow-ref name="post-vacation-balance-add-flow" doc:id="sapi-apikit-post-balance-add-001"/>
+    </flow>
+
+</mule>

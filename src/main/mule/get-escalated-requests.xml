@@ -1,0 +1,157 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:db="http://www.mulesoft.org/schema/mule/db"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/db http://www.mulesoft.org/schema/mule/db/current/mule-db.xsd">
+
+    <!--
+        SAPI-ORACLE - RF27 Escalamiento de suplentes (N+2)
+
+          GET /api/v1/vacations/escalated?personId={N+2}&assignmentId={asignación del N+2}
+
+        Solicitudes PENDIENTES que el N+2 debe atender porque las pidió un colaborador que es
+        suplente ACTIVO de su propio jefe directo (N+1):
+          1. Reportes directos del N+2 (Oracle directReports) → candidatos a N+1.
+          2. Suplencias activas de esos N+1 (usuarios_suplentes, vigentes).
+          3. Se conserva el suplente solo si es reporte directo de ese N+1 (Criterio 2).
+          4. Ausencias del suplente con absenceDispStatus = AWAITING.
+        La aprobación se hace con PATCH /vacations/action usando personId = N+1 (aprobador en
+        Oracle, mismo modelo que la suplencia) y autorizo = nombre del N+2.
+    -->
+    <flow name="get-escalated-requests-flow" doc:id="sapi-esc-flow-001">
+        <set-variable variableName="escManagerId" value="#[trim((attributes.queryParams.personId default '') as String)]" doc:name="Set N+2" doc:id="sapi-esc-n2-001" />
+        <set-variable variableName="escManagerAssignmentId" value="#[trim((attributes.queryParams.assignmentId default '') as String)]" doc:name="Set N+2 assignment" doc:id="sapi-esc-n2asg-001" />
+        <choice doc:name="¿Parámetros?" doc:id="sapi-esc-valid-001">
+            <when expression="#[!(vars.escManagerId matches /^\d+$/) or !(vars.escManagerAssignmentId matches /^\d+$/)]">
+                <raise-error type="APP:BAD_REQUEST" description="personId y assignmentId son obligatorios y numéricos." doc:name="Raise Bad Request" doc:id="sapi-esc-400-001" />
+            </when>
+        </choice>
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-esc-log-001"
+            message='#[output application/java --- "Executing | " ++ flow.name ++ " | N+2=" ++ vars.escManagerId]' />
+        <flow-ref name="get-hcm-jwt" doc:name="HCM Token" doc:id="sapi-esc-token-001" />
+
+        <!-- 1. Reportes directos del N+2 -->
+        <set-variable variableName="escDrPersonId" value="#[vars.escManagerId]" doc:name="DR personId" doc:id="sapi-esc-dr1-p-001" />
+        <set-variable variableName="escDrAssignmentId" value="#[vars.escManagerAssignmentId]" doc:name="DR assignmentId" doc:id="sapi-esc-dr1-a-001" />
+        <flow-ref name="escalated-direct-reports-subflow" doc:name="Directos del N+2" doc:id="sapi-esc-dr1-001" />
+        <set-variable variableName="escN1List" value="#[vars.escDirectReports default []]" doc:name="Set N+1 list" doc:id="sapi-esc-n1list-001" />
+
+        <set-variable variableName="escResult" value="#[[]]" doc:name="Init result" doc:id="sapi-esc-init-001" />
+        <choice doc:name="¿Tiene reportes?" doc:id="sapi-esc-has-n1-001">
+            <when expression="#[!isEmpty(vars.escN1List)]">
+                <!-- 2. Suplencias activas de los N+1 -->
+                <db:select doc:name="Suplencias activas" doc:id="sapi-esc-db-001" config-ref="PostgreSQL_Config" target="escSubstitutes">
+                    <db:sql><![CDATA[SELECT DISTINCT person_id, num_empleado, nombre_persona, person_id_gerente
+FROM usuarios_suplentes
+WHERE status = TRUE
+  AND person_id IS NOT NULL
+  AND person_id_gerente = ANY (string_to_array(:managers, ','))
+  AND fecha_alta <= (now() AT TIME ZONE 'America/Mexico_City')::date
+  AND (fecha_fin IS NULL OR fecha_fin >= (now() AT TIME ZONE 'America/Mexico_City')::date)]]></db:sql>
+                    <db:input-parameters><![CDATA[#[output application/java --- { managers: (vars.escN1List map ($.PersonId as String)) joinBy "," }]]]></db:input-parameters>
+                </db:select>
+
+                <foreach collection="#[(vars.escN1List default []) filter ((n1) -> !isEmpty((vars.escSubstitutes default []) filter ((s) -> (s.person_id_gerente as String) == (n1.PersonId as String))))]" doc:name="Por N+1 con suplente" doc:id="sapi-esc-foreach-n1-001">
+                    <set-variable variableName="escN1" value="#[payload]" doc:name="Set N+1" doc:id="sapi-esc-n1-001" />
+                    <!-- 3. Directos del N+1 para verificar que el suplente es colaborador suyo -->
+                    <set-variable variableName="escDrPersonId" value="#[vars.escN1.PersonId as String]" doc:name="DR personId" doc:id="sapi-esc-dr2-p-001" />
+                    <set-variable variableName="escDrAssignmentId" value="#[vars.escN1.AssignmentId as String]" doc:name="DR assignmentId" doc:id="sapi-esc-dr2-a-001" />
+                    <flow-ref name="escalated-direct-reports-subflow" doc:name="Directos del N+1" doc:id="sapi-esc-dr2-001" />
+                    <set-variable variableName="escTeamIds" value="#[(vars.escDirectReports default []) map ($.PersonId as String)]" doc:name="Team ids" doc:id="sapi-esc-team-001" />
+
+                    <foreach collection="#[(vars.escSubstitutes default []) filter ((s) -> (s.person_id_gerente as String) == (vars.escN1.PersonId as String) and (vars.escTeamIds contains (s.person_id as String)))]" doc:name="Por suplente" doc:id="sapi-esc-foreach-sub-001">
+                        <set-variable variableName="escSub" value="#[payload]" doc:name="Set suplente" doc:id="sapi-esc-sub-001" />
+                        <!-- 4. Ausencias pendientes del suplente -->
+                        <try doc:name="Try Absences" doc:id="sapi-esc-abs-try-001">
+                            <http:request method="GET" doc:name="GET Absences" doc:id="sapi-esc-abs-001"
+                                config-ref="HTTP_Request_Oracle" path="/hcmRestApi/resources/11.13.18.05/absences" target="oracleMsg" targetValue="#[message]">
+                                <http:headers><![CDATA[#[output application/java --- {
+    "Accept-Encoding" : "gzip", "Rest-Framework-version": "4" }]]]></http:headers>
+                                <http:query-params><![CDATA[#[output application/java
+---
+{
+    "q"        : "personId=" ++ (vars.escSub.person_id as String) ++ " and absenceDispStatus='AWAITING'",
+    "fields"   : "personAbsenceEntryId,absenceTypeId,absenceType,absenceDispStatus,startDate,endDate,duration,comments,legalEntityId",
+    "limit"    : "50",
+    "onlyData" : "true"
+}]]]></http:query-params>
+                            </http:request>
+                            <flow-ref name="oracle-gunzip-subflow" doc:name="Descomprimir gzip" doc:id="sapi-esc-abs-gz-001" />
+                            <set-variable variableName="escAbsences" value="#[vars.oracleBody]" doc:name="escAbsences" doc:id="sapi-esc-abs-gz-002" />
+                            <error-handler>
+                                <on-error-continue type="ANY" doc:name="Sin ausencias" doc:id="sapi-esc-abs-err-001">
+                                    <logger level="WARN" doc:id="sapi-esc-abs-warn-001"
+                                        message='#[output application/java --- "RF27 WARN | no se pudieron leer ausencias del suplente " ++ (vars.escSub.person_id as String) ++ " | " ++ (error.description default "")]' />
+                                    <set-variable variableName="escAbsences" value="#[{ items: [] }]" doc:name="Empty" doc:id="sapi-esc-abs-empty-001" />
+                                </on-error-continue>
+                            </error-handler>
+                        </try>
+                        <set-variable variableName="escResult" doc:name="Acumular" doc:id="sapi-esc-acc-001"
+                            value="#[output application/java --- (vars.escResult default []) ++ (((vars.escAbsences.items default []) filter ((a) -> upper((a.absenceDispStatus default '') as String) == 'AWAITING')) map ((a) -> {
+    absenceId        : a.personAbsenceEntryId as String,
+    absenceType      : a.absenceType default '',
+    startDate        : a.startDate,
+    endDate          : a.endDate,
+    duration         : a.duration,
+    comments         : a.comments default '',
+    employeePersonId : vars.escSub.person_id as String,
+    employeeNumber   : (vars.escSub.num_empleado default '') as String,
+    employeeName     : (vars.escSub.nombre_persona default '') as String,
+    employeeLegalEntityId : (a.legalEntityId default '') as String,
+    employeeAssignmentId : ((((vars.escDirectReports default []) filter ((d) -> (d.PersonId as String) == (vars.escSub.person_id as String)))[0].AssignmentId) default '') as String,
+    managerPersonId  : vars.escN1.PersonId as String,
+    managerName      : (vars.escN1.DisplayName default '') as String
+}))]" />
+                    </foreach>
+                </foreach>
+            </when>
+        </choice>
+
+        <ee:transform doc:name="Response" doc:id="sapi-esc-response-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+(vars.escResult default []) orderBy $.startDate]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+        <logger level="INFO" doc:name="Logger Fin" doc:id="sapi-esc-log-002"
+            message='#[output application/java --- "RF27 | N+2=" ++ vars.escManagerId ++ " | escaladas=" ++ (sizeOf(vars.escResult default []) as String)]' />
+    </flow>
+
+    <!-- Reportes directos. Entrada: vars.escDrPersonId, vars.escDrAssignmentId · Salida: vars.escDirectReports -->
+    <sub-flow name="escalated-direct-reports-subflow" doc:id="sapi-esc-dr-subflow-001">
+        <try doc:name="Try Direct Reports" doc:id="sapi-esc-dr-try-001">
+            <http:request method="GET" doc:name="GET directReports" doc:id="sapi-esc-dr-request-001"
+                config-ref="HTTP_Request_Oracle" target="escDrResponse"
+                path="#['/hcmRestApi/resources/11.13.18.05/publicWorkers/' ++ vars.escDrPersonId ++ '/child/assignments/' ++ vars.escDrAssignmentId ++ '/child/directReports']">
+                <http:headers><![CDATA[#[output application/java --- { "Rest-Framework-version": "4" }]]]></http:headers>
+                <http:query-params><![CDATA[#[output application/java
+---
+{
+    "fields"       : "PersonId,DisplayName,AssignmentId",
+    "finder"       : "findDirectReports;WorkerType=C N E",
+    "limit"        : "500",
+    "onlyData"     : "true",
+    "totalResults" : "false"
+}]]]></http:query-params>
+            </http:request>
+            <error-handler>
+                <on-error-continue type="ANY" doc:name="Sin reportes" doc:id="sapi-esc-dr-err-001">
+                    <logger level="WARN" doc:id="sapi-esc-dr-warn-001"
+                        message='#[output application/java --- "RF27 WARN | directReports falló para " ++ (vars.escDrPersonId default "") ++ " | " ++ (error.description default "")]' />
+                    <set-variable variableName="escDrResponse" value="#[{ items: [] }]" doc:name="Empty" doc:id="sapi-esc-dr-empty-001" />
+                </on-error-continue>
+            </error-handler>
+        </try>
+        <set-variable variableName="escDirectReports" doc:name="Set directs" doc:id="sapi-esc-dr-set-001"
+            value="#[output application/java --- ((vars.escDrResponse.items default []) filter (($.PersonId default '') != '' and ($.PersonId as String) != vars.escDrPersonId)) distinctBy ($.PersonId as String)]" />
+    </sub-flow>
+
+</mule>

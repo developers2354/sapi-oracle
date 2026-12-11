@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd">
+
+    <!--
+        SAPI-ORACLE - RF26: días de vacaciones pendientes NO gozados de un EXcolaborador
+        (para el Sistema de Liquidaciones).
+
+          GET /api/v1/terminations/{employeeNumber}/pending-days
+
+        Reporte BIP: bip.report.liquidacion.path (sql/oracle-bip/reporte_liquidacion_pendientes.sql).
+        Saldo a la fecha de baja, sin Beneficio Directivo; periodos anteriores solo dentro de la
+        vigencia legal (bip.report.liquidacion.mesesVigencia, 18 por defecto).
+        404 (APP:NOT_FOUND) si el número no corresponde a un colaborador con baja activa.
+    -->
+    <flow name="get-termination-pending-days-flow" doc:id="sapi-liq-flow-001">
+        <set-variable variableName="liqEmployeeNumber" value="#[trim((attributes.uriParams.employeeNumber default '') as String)]" doc:name="Set employeeNumber" doc:id="sapi-liq-num-001" />
+        <choice doc:name="¿Número válido?" doc:id="sapi-liq-valid-001">
+            <when expression="#[!(vars.liqEmployeeNumber matches /^\d{1,30}$/)]">
+                <raise-error type="APP:BAD_REQUEST" description="employeeNumber debe ser numérico." doc:name="Raise Bad Request" doc:id="sapi-liq-400-001" />
+            </when>
+        </choice>
+
+        <set-variable variableName="reportName" value="liquidacion-pendientes" doc:name="Set reportName" doc:id="sapi-liq-report-001" />
+        <set-variable variableName="bipReportPath" value="${bip.report.liquidacion.path}" doc:name="Set bipReportPath" doc:id="sapi-liq-path-001" />
+        <set-variable variableName="bipFormat" value="xml" doc:name="Set bipFormat" doc:id="sapi-liq-format-001" />
+        <set-variable variableName="bipParams" doc:name="Set bipParams" doc:id="sapi-liq-params-001"
+            value="#[output application/java --- [ { name: 'p_worker_number', value: vars.liqEmployeeNumber }, { name: 'p_meses_vigencia', value: (p('bip.report.liquidacion.mesesVigencia') default '18') as String } ]]" />
+        <logger level="INFO" doc:name="Logger Inicio" doc:id="sapi-liq-log-001"
+            message='#[output application/java --- "Executing | " ++ flow.name ++ " | employeeNumber=" ++ vars.liqEmployeeNumber]' />
+        <flow-ref name="call-bip-soap-subflow" doc:name="Call BI Publisher" doc:id="sapi-liq-bip-001" />
+
+        <ee:transform doc:name="Parse (por nombre)" doc:id="sapi-liq-parse-001">
+            <ee:variables>
+                <ee:set-variable variableName="liqRow"><![CDATA[%dw 2.0
+output application/java
+import fromBase64 from dw::core::Binaries
+ns soap http://schemas.xmlsoap.org/soap/envelope/
+ns pub http://xmlns.oracle.com/oxp/service/PublicReportService
+var raw  = vars.bipResponse.soap#Envelope.soap#Body.pub#runReportResponse.pub#runReportReturn.pub#reportBytes as String default ""
+var xml  = if (raw != "") read(fromBase64(raw), "application/xml") else {}
+var root = xml[0]
+var rows = if (root is Object) ((root filterObject ((v, k) -> ((k as String) startsWith "G_") or ((k as String) == "ROW"))) pluck $) else []
+---
+(rows filter ($ is Object))[0] default null]]></ee:set-variable>
+            </ee:variables>
+        </ee:transform>
+        <remove-variable variableName="bipResponse" doc:name="Liberar sobre SOAP" doc:id="sapi-liq-free-soap-001" />
+        <remove-variable variableName="bipMessage" doc:name="Liberar respuesta BIP" doc:id="sapi-liq-free-msg-001" />
+
+        <choice doc:name="¿Baja activa?" doc:id="sapi-liq-found-001">
+            <when expression="#[vars.liqRow == null]">
+                <raise-error type="APP:NOT_FOUND" doc:name="Raise Not Found" doc:id="sapi-liq-404-001"
+                    description="#['El número ' ++ vars.liqEmployeeNumber ++ ' no corresponde a un colaborador con baja activa.']" />
+            </when>
+        </choice>
+
+        <ee:transform doc:name="Format Response" doc:id="sapi-liq-response-001">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var r = vars.liqRow
+fun s(v) = trim((v default "") as String)
+fun n(v) = (s(v) as Number) default 0
+---
+{
+    numeroEmpleado         : s(r.NUMERO_EMPLEADO),
+    personId               : s(r.PERSON_ID),
+    nombre                 : s(r.NOMBRE),
+    fechaBaja              : s(r.FECHA_BAJA),
+    fechaAniversario       : s(r.FECHA_ANIVERSARIO),
+    fechaLimiteAnteriores  : s(r.FECHA_LIMITE_ANTERIORES),
+    diasAniversario        : n(r.DIAS_ANIVERSARIO),
+    diasPeriodosAnteriores : n(r.DIAS_PERIODOS_ANTERIORES),
+    diasAdicionales        : n(r.DIAS_ADICIONALES),
+    totalPendientes        : n(r.TOTAL_PENDIENTES),
+    incluyeBeneficioDirectivo : false
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+        <logger level="INFO" doc:name="Logger Fin" doc:id="sapi-liq-log-002"
+            message='#[output application/java --- "RF26 | employeeNumber=" ++ vars.liqEmployeeNumber ++ " | total=" ++ (payload.totalPendientes as String)]' />
+    </flow>
+
+</mule>
