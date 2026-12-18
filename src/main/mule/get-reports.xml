@@ -369,7 +369,7 @@ var ms = ((now() as DateTime) - vars.startReport) as Number {unit: "milliseconds
     <sub-flow name="call-bip-soap-subflow" doc:id="sapi-call-bip-soap-001">
         <!-- Basic Auth para BI Publisher PublicReportService (mismo esquema que get-team-data) -->
         <set-variable variableName="token" doc:name="Set BIP Basic Auth" doc:id="sapi-run-bip-auth-001"
-            value="#[%dw 2.0&#10;output application/java&#10;import toBase64 from dw::core::Binaries&#10;---&#10;'Basic ' ++ toBase64((p('bip.user') ++ ':' ++ p('bip.password')) as Binary)]" />
+            value="#[%dw 2.0&#10;output application/java&#10;import dw::BipCredentials&#10;---&#10;BipCredentials::basicAuthHeader()]" />
 
         <ee:transform doc:name="Build SOAP Request" doc:id="sapi-run-bip-soap-001">
             <ee:message>
@@ -377,6 +377,7 @@ var ms = ((now() as DateTime) - vars.startReport) as Number {unit: "milliseconds
 output application/xml writeDeclaration=true
 ns soapenv http://schemas.xmlsoap.org/soap/envelope/
 ns pub http://xmlns.oracle.com/oxp/service/PublicReportService
+import dw::BipCredentials
 ---
 {
     soapenv#Envelope: {
@@ -393,8 +394,8 @@ ns pub http://xmlns.oracle.com/oxp/service/PublicReportService
                     },
                     pub#reportAbsolutePath: vars.bipReportPath
                 },
-                pub#userID: p('bip.user') default '',
-                pub#password: p('bip.password') default ''
+                pub#userID: BipCredentials::bipUser(),
+                pub#password: BipCredentials::bipSecret()
             }
         }
     }

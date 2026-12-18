@@ -3,7 +3,7 @@
 # El api.id de API Manager se inyecta como variable de entrada en el deploy: -Dapi.id=<ID>.
 
 # --- Funcionalidad nueva (reportes, catálogos, autoaprobación, KPIs de equipo) ---
-# Las credenciales de BI Publisher (bip.user / bip.password) NO van aquí: son propiedades seguras de Runtime Manager.
+# Las credenciales de BI Publisher NO van aquí: son propiedades seguras de Runtime Manager (ver dw/BipCredentials.dwl).
 http:
   listener.readTimeout: "230000"
 

@@ -40,16 +40,10 @@ bip:
       maxRows: "500000"
       # Excel se arma en memoria (no hay streaming para xlsx): arriba de este tope → 400, usar CSV o filtros
       xlsxMaxRows: "50000"
-  user: ""
-  password: ""
+  # Usuario y credencial de BIP: propiedades seguras de Runtime Manager (ver dw/BipCredentials.dwl).
 
-tls:
-  keystorePath: "keystore.jks"
-  type: "JKS"
-  alias: ""
-'secure::tls':
-  password: "${TLS_KEYSTORE_PASSWORD}"
-  keyPassword: "${TLS_KEY_PASSWORD}"
+# TLS de entrada/salida: no se configura keystore propio en la app (CloudHub termina TLS en el balanceador).
+# Si algún día se requiere, sus claves deben ir solo en las propiedades seguras de Runtime Manager.
   
 
 # TTL del cache de tokens JWT (Object Store en memoria). Oracle acepta el token ~8h;

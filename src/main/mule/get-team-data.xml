@@ -63,7 +63,7 @@ http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/htt
 
         <!-- Basic Auth para BI Publisher PublicReportService -->
         <set-variable variableName="token" doc:name="Set BIP Basic Auth" doc:id="sapi-td-auth-001"
-            value="#[%dw 2.0&#10;output application/java&#10;import toBase64 from dw::core::Binaries&#10;---&#10;'Basic ' ++ toBase64((p('bip.user') ++ ':' ++ p('bip.password')) as Binary)]" />
+            value="#[%dw 2.0&#10;output application/java&#10;import dw::BipCredentials&#10;---&#10;BipCredentials::basicAuthHeader()]" />
 
         <!-- Construir SOAP envelope para BI Publisher runReport -->
         <ee:transform doc:name="Build SOAP Request" doc:id="sapi-td-build-soap-001">
@@ -72,6 +72,7 @@ http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/htt
 output application/xml writeDeclaration=true
 ns soapenv http://schemas.xmlsoap.org/soap/envelope/
 ns pub http://xmlns.oracle.com/oxp/service/PublicReportService
+import dw::BipCredentials
 
 var reportPath = p('bip.report.teamday.path') default "/Custom/Integraciones_OCloud/Ausencias/Team-day_REP.xdo"
 
@@ -106,8 +107,8 @@ var reportParams = [
                     },
                     pub#reportAbsolutePath: reportPath
                 },
-                pub#userID: p('bip.user') default '',
-                pub#password: p('bip.password') default ''
+                pub#userID: BipCredentials::bipUser(),
+                pub#password: BipCredentials::bipSecret()
             }
         }
     }

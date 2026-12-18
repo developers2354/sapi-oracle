@@ -38,6 +38,31 @@
                             <artifactId>postgresql</artifactId>
                         </sharedLibrary>
                     </sharedLibraries>
+                    <additionalPluginDependencies>
+                        <!-- Remediacion SCA (Checkmarx 2026-12-17): APIkit empaqueta jackson-databind 2.22.4
+                             (CVE-2026-142546/142548/150521) en su propio classloader; se sustituye por 2.23.1 -->
+                        <plugin>
+                            <groupId>org.mule.modules</groupId>
+                            <artifactId>mule-apikit-module</artifactId>
+                            <additionalDependencies>
+                                <dependency>
+                                    <groupId>com.fasterxml.jackson.core</groupId>
+                                    <artifactId>jackson-databind</artifactId>
+                                    <version>2.23.1</version>
+                                </dependency>
+                                <dependency>
+                                    <groupId>com.fasterxml.jackson.core</groupId>
+                                    <artifactId>jackson-core</artifactId>
+                                    <version>2.23.1</version>
+                                </dependency>
+                                <dependency>
+                                    <groupId>com.fasterxml.jackson.core</groupId>
+                                    <artifactId>jackson-annotations</artifactId>
+                                    <version>2.23</version>
+                                </dependency>
+                            </additionalDependencies>
+                        </plugin>
+                    </additionalPluginDependencies>
                 </configuration>
             </plugin>
             <plugin>
@@ -99,6 +124,14 @@
          No cambian el jar desplegable: los conectores (mule-plugin) empaquetan sus propias dependencias. -->
     <dependencyManagement>
         <dependencies>
+            <!-- Remediacion SCA (Checkmarx 2026-12-17): jackson-databind 2.22.4 (CVE-2026-142546/142548/150521) -> 2.23.1 -->
+            <dependency>
+                <groupId>com.fasterxml.jackson</groupId>
+                <artifactId>jackson-bom</artifactId>
+                <version>2.23.1</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
             <dependency>
                 <groupId>com.google.guava</groupId>
                 <artifactId>guava</artifactId>
@@ -164,8 +197,23 @@
         <dependency>
             <groupId>org.mule.modules</groupId>
             <artifactId>mule-apikit-module</artifactId>
-            <version>1.13.5</version>
+            <version>1.13.8</version>
             <classifier>mule-plugin</classifier>
+            <exclusions>
+                <!-- jackson 2.22.4 vulnerable; APIkit recibe 2.23.1 via additionalPluginDependencies (mule-maven-plugin) -->
+                <exclusion>
+                    <groupId>com.fasterxml.jackson.core</groupId>
+                    <artifactId>jackson-databind</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>com.fasterxml.jackson.core</groupId>
+                    <artifactId>jackson-core</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>com.fasterxml.jackson.core</groupId>
+                    <artifactId>jackson-annotations</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
         <dependency>
             <groupId>com.mulesoft.modules</groupId>
@@ -183,7 +231,7 @@
         <dependency>
             <groupId>org.mule.connectors</groupId>
             <artifactId>mule-db-connector</artifactId>
-            <version>1.15.1</version>
+            <version>1.16.3</version>
             <classifier>mule-plugin</classifier>
         </dependency>
         <dependency>

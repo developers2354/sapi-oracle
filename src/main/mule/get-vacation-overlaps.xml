@@ -39,6 +39,7 @@ http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/htt
 output application/xml writeDeclaration=true
 ns soapenv http://schemas.xmlsoap.org/soap/envelope/
 ns pub http://xmlns.oracle.com/oxp/service/PublicReportService
+import dw::BipCredentials
 
 var reportPath = p('bip.report.overlaps.path') default "/Custom/Integraciones_OCloud/Ausencias/Saber-Empalmes/Obtener-Empalmes_REP.xdo"
 
@@ -62,8 +63,8 @@ var reportParams = [
                     },
                     pub#reportAbsolutePath: reportPath
                 },
-                pub#userID: p('bip.user') default '',
-                pub#password: p('bip.password') default ''
+                pub#userID: BipCredentials::bipUser(),
+                pub#password: BipCredentials::bipSecret()
             }
         }
     }
