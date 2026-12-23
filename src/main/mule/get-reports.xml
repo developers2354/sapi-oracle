@@ -369,7 +369,7 @@ var ms = ((now() as DateTime) - vars.startReport) as Number {unit: "milliseconds
     <sub-flow name="call-bip-soap-subflow" doc:id="sapi-call-bip-soap-001">
         <!-- Basic Auth para BI Publisher PublicReportService (mismo esquema que get-team-data) -->
         <set-variable variableName="token" doc:name="Set BIP Basic Auth" doc:id="sapi-run-bip-auth-001"
-            value="#[%dw 2.0&#10;output application/java&#10;import dw::BipCredentials&#10;---&#10;BipCredentials::basicAuthHeader()]" />
+            value="#[%dw 2.0&#10;output application/java&#10;import dw::BipCredentials&#10;---&#10;BipCredentials::basicAuthHeader(p('bip.user'), p('bip.password'))]" />
 
         <ee:transform doc:name="Build SOAP Request" doc:id="sapi-run-bip-soap-001">
             <ee:message>
@@ -394,8 +394,8 @@ import dw::BipCredentials
                     },
                     pub#reportAbsolutePath: vars.bipReportPath
                 },
-                pub#userID: BipCredentials::bipUser(),
-                pub#password: BipCredentials::bipSecret()
+                pub#userID: BipCredentials::bipUser(p('bip.user')),
+                pub#password: BipCredentials::bipSecret(p('bip.password'))
             }
         }
     }

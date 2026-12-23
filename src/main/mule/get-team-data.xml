@@ -63,7 +63,7 @@ http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/htt
 
         <!-- Basic Auth para BI Publisher PublicReportService -->
         <set-variable variableName="token" doc:name="Set BIP Basic Auth" doc:id="sapi-td-auth-001"
-            value="#[%dw 2.0&#10;output application/java&#10;import dw::BipCredentials&#10;---&#10;BipCredentials::basicAuthHeader()]" />
+            value="#[%dw 2.0&#10;output application/java&#10;import dw::BipCredentials&#10;---&#10;BipCredentials::basicAuthHeader(p('bip.user'), p('bip.password'))]" />
 
         <!-- Construir SOAP envelope para BI Publisher runReport -->
         <ee:transform doc:name="Build SOAP Request" doc:id="sapi-td-build-soap-001">
@@ -107,8 +107,8 @@ var reportParams = [
                     },
                     pub#reportAbsolutePath: reportPath
                 },
-                pub#userID: BipCredentials::bipUser(),
-                pub#password: BipCredentials::bipSecret()
+                pub#userID: BipCredentials::bipUser(p('bip.user')),
+                pub#password: BipCredentials::bipSecret(p('bip.password'))
             }
         }
     }
